@@ -223,6 +223,45 @@ fn a_dropped_connection_approves_nothing() {
 }
 
 #[test]
+fn what_i_review_here_is_reviewed_there() {
+    let w = World::new();
+    let (hub, there) = (w.hub(), w.there());
+    w.machine(&["add", "box"]);
+    let finish = |session: &str| {
+        say(&w.at("box"), session, "UserPromptSubmit", json!({"prompt": "go"}));
+        say(&w.at("box"), session, "Stop", json!({"last_assistant_message": "done"}));
+    };
+    let clear = |session: &str, kind: &str| {
+        let inbox = hub.until("/api/v1/inbox", |v| item(v, session).is_some_and(|i| i["kind"] == kind));
+        let id = item(&inbox, session).unwrap()["event"]["id"].as_i64().unwrap();
+        assert_eq!(hub.send("POST", &format!("/api/v1/events/{id}/clear"), json!({})).0, 200);
+    };
+    finish("a");
+    finish("b");
+    clear("m1.a", "finished");
+    let inbox = there.until("/api/v1/inbox", |v| item(v, "a").is_none());
+    assert!(item(&inbox, "b").is_some(), "only the one I reviewed");
+    assert!(there.get("/api/v1/sessions/a/card")["last_reviewed"].is_i64());
+
+    // While the link is down, it is kept for later.
+    w.drop_link();
+    hub.until("/api/v1/inbox", |v| !up(v));
+    clear("m1.b", "finished");
+    assert!(item(&there.get("/api/v1/inbox"), "b").is_some());
+    w.back();
+    there.until("/api/v1/inbox", |v| item(v, "b").is_none());
+
+    // Dismissing a request here must not touch it there: that would unlock the terminal while the prompt is open.
+    hub.until("/api/v1/inbox", up);
+    let mut held = ask(&w.at("box"), "a", "c1", "make a");
+    clear("m1.a", "approval");
+    finish("b"); // reviewed after it, so once this has arrived, the dismissal would have too
+    clear("m1.b", "finished");
+    let inbox = there.until("/api/v1/inbox", |v| item(v, "b").is_none());
+    assert!(item(&inbox, "a").is_some_and(|i| i["kind"] == "approval") && held.waits());
+}
+
+#[test]
 fn the_hubs_rules_apply_on_the_machine() {
     let w = World::new();
     let (hub, there) = (w.hub(), w.there());

@@ -21,7 +21,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::sync::mpsc;
 
 /// Raised when an older `sb` on the other side could not follow any more.
-const PROTOCOL: u32 = 1;
+const PROTOCOL: u32 = 2;
 /// Each side says something at least this often, so that the other notices when the network is gone.
 const BEAT: Duration = Duration::from_secs(10);
 const SILENCE: Duration = Duration::from_secs(30);
@@ -61,8 +61,18 @@ enum Down {
     From(i64),
     /// My changes to the risk rules.
     Rules(Value),
+    /// The last finished work that I marked reviewed in each session. Sent again each time, as it does no harm twice.
+    Reviewed(Vec<Review>),
     Ask { id: u64, what: Ask },
     Beat,
+}
+
+/// Ids are the machine's own. It can give the id of an erased event to a new one, so the session must fit too.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Review {
+    session: String,
+    event: i64,
+    ts: i64,
 }
 
 /// Something that stays on the machine until I look at it. Ids are the machine's own.

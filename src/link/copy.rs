@@ -1,6 +1,6 @@
 //! Copies what happened on another machine into this database. Everything in it is the machine's word, so its ids get the
 //! machine's prefix, and it can only ever add to its own sessions.
-use super::{Row, prefix};
+use super::{Review, Row, prefix, split};
 use crate::event::{Actor, Event, Kind, Level};
 use crate::store::Store;
 use crate::{attention, layout, redact, trash};
@@ -87,6 +87,17 @@ pub fn rows(store: &Store, machine: &Machine, rows: Vec<Value>, upto: i64, now: 
 /// The event here that was copied from one there.
 fn local(store: &Store, origin: &str) -> Result<Option<i64>> {
     Ok(store.db.prepare_cached("SELECT id FROM events WHERE origin = ?")?.query_row([origin], |r| r.get(0)).optional()?)
+}
+
+/// The last finished work of each of its sessions that I marked reviewed. Not the requests I dismissed: there, that would
+/// also unlock the agent's terminal while the prompt may still be open, and a key could then approve it.
+pub(super) fn reviewed(store: &Store, machine: i64) -> Result<Vec<Review>> {
+    let mut q = store.db.prepare_cached(
+        "SELECT e.session_id, e.origin, c.ts, MAX(e.id) FROM cleared c JOIN events e ON e.id = c.event_id
+         WHERE e.origin >= ? AND e.origin < ? AND e.kind = 'turn_end' GROUP BY e.session_id",
+    )?;
+    let found = q.query_map([prefix(machine), format!("m{machine}/")], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?)))?;
+    found.map(|r| r.map_err(Into::into).and_then(|(session, event, ts)| Ok(Review { session: split(&session).1.into(), event: split(&event).1.parse()?, ts }))).collect()
 }
 
 struct Copy<'a> {

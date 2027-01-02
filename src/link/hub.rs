@@ -81,8 +81,8 @@ struct Link {
     /// How far its clock is ahead, in milliseconds.
     ahead: i64,
     asks: Option<mpsc::Sender<Question>>,
-    /// Tells it that the rules changed.
-    rules: Arc<tokio::sync::Notify>,
+    /// Tells it that I changed the rules or reviewed something.
+    decided: Arc<tokio::sync::Notify>,
     task: AbortHandle,
 }
 
@@ -105,10 +105,10 @@ impl Links {
         self.all().values().any(|l| l.machine == Some(machine) && l.state == State::Connected)
     }
 
-    /// My rules apply on every machine.
-    pub fn rules_changed(&self) {
+    /// Passes on my rules, which apply on every machine, and what I reviewed.
+    pub fn decided(&self) {
         for l in self.all().values() {
-            l.rules.notify_one();
+            l.decided.notify_one();
         }
     }
 
@@ -139,21 +139,21 @@ pub fn start(app: &Arc<App>) -> Result<()> {
 }
 
 fn connect(app: &Arc<App>, ssh: String) {
-    let rules = Arc::new(tokio::sync::Notify::new());
+    let decided = Arc::new(tokio::sync::Notify::new());
     let mut all = app.links.all(); // until it is in there, its task cannot say anything
-    let task = tokio::spawn(keep(app.clone(), ssh.clone(), rules.clone())).abort_handle();
-    let link = Link { state: State::Connecting, why: String::new(), machine: None, ahead: 0, asks: None, rules, task };
+    let task = tokio::spawn(keep(app.clone(), ssh.clone(), decided.clone())).abort_handle();
+    let link = Link { state: State::Connecting, why: String::new(), machine: None, ahead: 0, asks: None, decided, task };
     if let Some(old) = all.insert(ssh, link) {
         old.task.abort(); // which ends its ssh too
     }
 }
 
 /// Connects again and again until I remove the machine.
-async fn keep(app: Arc<App>, ssh: String, rules: Arc<tokio::sync::Notify>) {
+async fn keep(app: Arc<App>, ssh: String, decided: Arc<tokio::sync::Notify>) {
     let mut wait = RETRY.0;
     loop {
         let (began, mut moved) = (Instant::now(), false);
-        let Err(Lost(state, why)) = run(&app, &ssh, &rules, &mut moved).await;
+        let Err(Lost(state, why)) = run(&app, &ssh, &decided, &mut moved).await;
         let mut lost = None;
         app.links.set(&ssh, |l| {
             lost = l.machine.filter(|_| l.state == State::Connected);
@@ -176,7 +176,7 @@ async fn keep(app: Arc<App>, ssh: String, rules: Arc<tokio::sync::Notify>) {
 }
 
 /// One connection, from start to end. It only ever ends with a reason. `moved` says whether anything was copied.
-async fn run(app: &Arc<App>, ssh: &str, rules: &tokio::sync::Notify, moved: &mut bool) -> Result<Infallible, Lost> {
+async fn run(app: &Arc<App>, ssh: &str, decided: &tokio::sync::Notify, moved: &mut bool) -> Result<Infallible, Lost> {
     // Another program can be used instead of ssh, as with GIT_SSH.
     let with = std::env::var_os("SB_SSH").map_or_else(|| program("ssh"), Into::into);
     let mut child = Command::new(with).args(SSH).args([ssh, THERE]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().context("ssh did not start")?;
@@ -204,7 +204,9 @@ async fn run(app: &Arc<App>, ssh: &str, rules: &tokio::sync::Notify, moved: &mut
     let Some(hello) = hello else { return Err(ended(&mut child, &errors).await) };
     if hello.protocol != PROTOCOL {
         let which = if hello.protocol < PROTOCOL { "there" } else { "here" };
-        return Err(Lost(State::Outdated, format!("sb is too old {which} ({} there, {} here)", hello.sb, env!("CARGO_PKG_VERSION"))));
+        // Two builds of one version can differ too, and then the numbers would only confuse.
+        let versions = if hello.sb == env!("CARGO_PKG_VERSION") { String::new() } else { format!(" ({} there, {} here)", hello.sb, env!("CARGO_PKG_VERSION")) };
+        return Err(Lost(State::Outdated, format!("sb is too old {which}{versions}")));
     }
     if [&hello.host, &hello.feed].iter().any(|id| id.len() < 32 || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_hexdigit())) {
         return Err(Lost(State::Outdated, "it did not say which machine it is".into()));
@@ -213,7 +215,7 @@ async fn run(app: &Arc<App>, ssh: &str, rules: &tokio::sync::Notify, moved: &mut
         Ok(m) => m,
         Err(why) => return Err(Lost(State::Refused, why)),
     };
-    to.write_all(&line(&Down::Rules(my_rules(app)?))).await?;
+    to.write_all(&decisions(app, machine.id)?).await?;
     to.write_all(&line(&Down::From(machine.copied))).await?;
     let (asks, mut asked) = mpsc::channel::<Question>(16);
     app.links.set(ssh, |l| (l.state, l.why, l.machine, l.ahead, l.asks) = (State::Connected, String::new(), Some(machine.id), hello.now - now(), Some(asks)));
@@ -248,7 +250,7 @@ async fn run(app: &Arc<App>, ssh: &str, rules: &tokio::sync::Notify, moved: &mut
                 waiting.insert(next, answer);
                 to.write_all(&line(&Down::Ask { id: next, what })).await?;
             }
-            _ = rules.notified() => to.write_all(&line(&Down::Rules(my_rules(app)?))).await?,
+            _ = decided.notified() => to.write_all(&decisions(app, machine.id)?).await?,
             _ = beat.tick() => {
                 if heard.elapsed() > SILENCE {
                     return Err(Lost(State::Offline, "it went silent".into()));
@@ -259,8 +261,12 @@ async fn run(app: &Arc<App>, ssh: &str, rules: &tokio::sync::Notify, moved: &mut
     }
 }
 
-fn my_rules(app: &App) -> Result<Value> {
-    Ok(serde_json::to_value(rulesets(&app.store())?)?)
+/// What I decided here that counts on a machine too. All of it each time, so nothing is lost while the link is down.
+fn decisions(app: &App, machine: i64) -> Result<Vec<u8>> {
+    let store = app.store();
+    let mut out = line(&Down::Rules(serde_json::to_value(rulesets(&store)?)?));
+    out.extend(line(&Down::Reviewed(copy::reviewed(&store, machine)?)));
+    Ok(out)
 }
 
 /// Copies what a machine sent, and tells open pages.

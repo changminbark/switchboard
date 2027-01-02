@@ -56,7 +56,7 @@ The main columns of `events`:
 | `projects` | A project: name, description, color, place on the canvas | `kept` marks one that stays while it is empty. `path` is no longer used |
 | `folders` | A folder, and the project that new sessions in it join | One project per folder. A folder without a row has none |
 | `session_groups` | A group inside a project | |
-| `cleared` | An event you reviewed or dismissed | Your last review of a session is the newest row here for one of its `turn_end` events, or its `reviewed` if that is later |
+| `cleared` | An event you reviewed or dismissed | Your last review of a session is the newest row here for one of its `turn_end` events, or its `reviewed` if that is later. A review of another machine's session is added there too, a dismissed request is not |
 | `opens` | A time you opened a session, and when you next acted in it | Used by "Is it helping?" |
 | `archive` | A saved conversation or note | A separate copy, so it survives erasing the session. `body` is a JSON list of messages |
 | `trash` | One deletion | `key` says what was deleted, such as `group:2`. `auto` marks sessions moved for being inactive |

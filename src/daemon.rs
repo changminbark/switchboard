@@ -179,7 +179,7 @@ impl App {
         match done {
             Ok(critical) => {
                 self.announce_open(&store, &critical)?;
-                self.links.rules_changed();
+                self.links.decided();
                 let _ = self.updates.send(json!({"type": "change", "session_id": null}));
                 Ok(before)
             }

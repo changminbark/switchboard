@@ -317,6 +317,7 @@ async fn clear(State(a): Ctx, Path(id): Path<i64>) -> Reply {
         a.requests.recorded(&store, &e.session_id, false)?;
         e.session_id
     };
+    a.links.decided();
     changed(&a, Some(&session))
 }
 

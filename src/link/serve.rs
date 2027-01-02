@@ -1,5 +1,6 @@
 //! The machine's side of a link: says what happened here, and hands over what the hub asks for.
-use super::{Ask, BEAT, Down, Hello, PROTOCOL, Row, SILENCE, Up, line, lines, split};
+use super::{Ask, BEAT, Down, Hello, PROTOCOL, Review, Row, SILENCE, Up, line, lines, split};
+use crate::event::Kind;
 use crate::daemon::{App, now, rulesets};
 use crate::risk::Rulesets;
 use crate::store::Store;
@@ -60,6 +61,13 @@ async fn run(app: &Arc<App>, conn: UnixStream) -> Result<()> {
                     Down::Rules(sets) => {
                         let a = app.clone();
                         tokio::task::spawn_blocking(move || take_rules(&a, &sets)).await??;
+                    }
+                    Down::Reviewed(all) => {
+                        let a = app.clone();
+                        let new = tokio::task::spawn_blocking(move || take_reviews(&a.store(), all, now())).await??;
+                        for session in new {
+                            let _ = app.updates.send(json!({"type": "change", "session_id": session}));
+                        }
                     }
                     Down::Ask { id, what } => {
                         let (a, answer) = (app.clone(), answer.clone());
@@ -146,6 +154,24 @@ fn take_rules(app: &App, sets: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Marks what I reviewed on the hub as reviewed here, and returns the sessions where that is new. Only finished work:
+/// a request stays open until it is answered or dismissed here, whatever the hub says.
+fn take_reviews(store: &Store, all: Vec<Review>, now: i64) -> Result<Vec<String>> {
+    let mut new = vec![];
+    store.atomic(|| {
+        for r in all {
+            let Some(e) = own(store, r.event)?.filter(|e| e.session_id == r.session && e.kind == Kind::TurnEnd) else { continue };
+            // The hub's clock can differ. I cannot have reviewed it before it happened, or later than now.
+            let ts = r.ts.min(now).max(e.ts);
+            if store.exec("INSERT OR IGNORE INTO cleared VALUES (?, ?)", &[&e.id, &ts])? > 0 {
+                new.push(r.session);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(new)
+}
+
 fn find(app: &App, what: Ask) -> Result<Value> {
     const GONE: &str = "it is no longer kept there";
     Ok(match what {
@@ -186,6 +212,24 @@ mod tests {
         waiting(&mut s, "b", "/one", "make", 2000);
         assert_eq!(s.session("b").unwrap()[0].id, 1, "the same id as before");
         assert_eq!(rows(&s, upto).unwrap().0.len(), 4, "but they are still seen as new");
+    }
+
+    #[test]
+    fn only_finished_work_is_marked_reviewed() {
+        let mut s = Store::memory();
+        waiting(&mut s, "a", "/one", "make", 1000);
+        let request = s.open_requests(None).unwrap()[0].id;
+        s.exec("INSERT INTO events (host_id, harness, session_id, ts, kind, actor, category, summary, risk_level, risk_rules, detail, raw_ref)
+                SELECT host_id, harness, 'b', 5000, 'turn_end', actor, category, 'done', 'quiet', '[]', '{}', raw_ref FROM events WHERE id = ?", &[&request]).unwrap();
+        let end = s.session("b").unwrap()[0].id;
+        let review = |session: &str, event, ts| vec![Review { session: session.into(), event, ts }];
+        assert!(take_reviews(&s, review("a", request, 6000), 7000).unwrap().is_empty(), "a request is not work to review");
+        assert!(take_reviews(&s, review("a", end, 6000), 7000).unwrap().is_empty(), "its id now belongs to another session");
+        assert!(take_reviews(&s, review("b", 999, 6000), 7000).unwrap().is_empty(), "erased here");
+        assert_eq!(s.db.query_row("SELECT COUNT(*) FROM cleared", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(take_reviews(&s, review("b", end, 9000), 7000).unwrap(), ["b"]);
+        assert_eq!(s.db.query_row("SELECT ts FROM cleared", [], |r| r.get::<_, i64>(0)).unwrap(), 7000, "not in the future");
+        assert!(take_reviews(&s, review("b", end, 9000), 8000).unwrap().is_empty(), "the second time changes nothing");
     }
 
     #[test]

@@ -2,6 +2,7 @@
 import { auth, h, icon } from "./base.js";
 
 const FONT = 12;
+const HISTORY = 5000; // lines
 const THEME = { background: "#131417", foreground: "#e6e6e6", cursor: "#e6e6e6", cursorAccent: "#131417", selectionBackground: "#3f5f8a",
   black: "#1d1f21", red: "#f2777a", green: "#7bc86c", yellow: "#e8b84a", blue: "#6ba7f0", magenta: "#c792ea", cyan: "#5cc8c8", white: "#d6d6d6",
   brightBlack: "#7d8088", brightRed: "#ff9a9a", brightGreen: "#9be08c", brightYellow: "#ffd479", brightBlue: "#93c1ff", brightMagenta: "#ddb3ff", brightCyan: "#86e1e1", brightWhite: "#ffffff" };
@@ -57,7 +58,7 @@ export class Live {
     const { Terminal, WebglAddon } = await load().catch(() => ({}));
     if (this.gone) return;
     if (!Terminal) return this.over("The terminal could not be loaded. Reload the page.");
-    const t = (this.t = new Terminal({ fontSize: FONT, fontFamily: "ui-monospace, Menlo, Consolas, 'DejaVu Sans Mono', monospace", theme: THEME, scrollback: 5000, cursorBlink: false, allowProposedApi: true, macOptionClickForcesSelection: true }));
+    const t = (this.t = new Terminal({ fontSize: FONT, fontFamily: "ui-monospace, Menlo, Consolas, 'DejaVu Sans Mono', monospace", theme: THEME, scrollback: HISTORY, cursorBlink: false, allowProposedApi: true, macOptionClickForcesSelection: true }));
     keepSilent(t);
     t.open(this.screen);
     t.onData((d) => this.type(encoder.encode(d)));
@@ -69,9 +70,9 @@ export class Live {
       e.preventDefault();
       return false;
     });
-    // herdr keeps the earlier lines itself. tmux sent them along, and then this has something to scroll.
+    // herdr keeps the earlier lines itself (`history` is false). tmux sent them along, and then this has something to scroll.
     t.attachCustomWheelEventHandler((e) => {
-      if (t.modes.mouseTrackingMode !== "none" || t.buffer.active.baseY > 0) return true;
+      if (t.modes.mouseTrackingMode !== "none" || (this.history && t.buffer.active.baseY > 0)) return true;
       this.wheel = (this.wheel || 0) + e.deltaY / (e.deltaMode ? 1 / 3 : 16);
       const lines = Math.trunc(this.wheel);
       this.wheel -= lines;
@@ -145,6 +146,7 @@ export class Live {
   }
 
   told(m) {
+    if ("history" in m) this.t.options.scrollback = (this.history = m.history) ? HISTORY : 0;
     if (m.size) this.resize(...m.size);
     if ("locked" in m) this.lock(m.locked);
     if (m.closed) this.over((this.why = m.closed));
@@ -155,7 +157,11 @@ export class Live {
     const { w, h } = this.cell(), room = this.room();
     const scale = Math.min(1, room.w / (cols * w), room.h / (rows * h));
     this.t.options.fontSize = scale < 1 ? Math.max(5, Math.floor(FONT * scale * 4) / 4) : FONT;
+    const changed = cols !== this.t.cols || rows !== this.t.rows;
     this.t.resize(cols, rows);
+    // herdr draws everything again at a new size. What was there has just been wrapped anew and partly put aside as
+    // history, and the wheel would reach only those few cut lines.
+    if (changed && !this.history) this.t.reset();
   }
 
   fit() {

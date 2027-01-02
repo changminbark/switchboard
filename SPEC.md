@@ -183,6 +183,7 @@ In the session panel, the **Now** tab gets the session's own terminal below the 
 - **Renderer:** xterm.js with its WebGL addon, kept in the repository (124 KB compressed). With six terminals repainting constantly it held 120 frames a second; ghostty-web reached 56, because it draws on the CPU, and restty is 4 MB and drew nothing under our content policy. Browsers allow about 16 GPU contexts, so they go to the terminals in view; any others are drawn without.
 - **Finding the pane:** the shim reports the pane it runs in. A pane belongs to the last session that reported from it and has not ended.
 - **Size:** the terminal takes the size of its place on the page. In tmux this happens only if nobody else has that window open and it has one pane. Otherwise it keeps its size and is scaled down.
+- **Scrolling back:** herdr keeps the earlier lines and scrolls them itself, so the page keeps none. tmux hands them over when the page connects, and the page scrolls them.
 - **No multiplexer, or the session has ended:** the latest exchange is shown instead, and why there is no terminal.
 - **Replying counts as reviewing:** a prompt I send from this terminal, or an answer to a request, marks the session reviewed as of the moment I sent it.
 

@@ -129,6 +129,7 @@ async fn run(app: &Arc<App>, session: &str, size: Size, page: &mut WebSocket) ->
     let mut child = Command::from(control.command(size)).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn().context("The multiplexer did not start")?;
     let (Some(mut to), Some(from)) = (child.stdin.take(), child.stdout.take()) else { bail!("no pipes") };
     let mut from = BufReader::with_capacity(1 << 16, from);
+    page.send(Message::text(json!({"history": control.scroll(-1).is_empty()}).to_string())).await?;
     to.write_all(&control.start(size)).await?;
     let mut updates = app.updates.subscribe();
     let (mut unlocked, mut shown, mut entered) = (HashSet::new(), None, None::<Instant>);

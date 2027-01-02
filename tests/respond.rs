@@ -189,6 +189,7 @@ fn a_terminal_is_locked_while_a_request_is_open() {
     // Without the space after the prompt, which older versions of tmux leave out.
     let all = read(&mut ws, |t| t.contains('$') && t.contains(r#"{"size":[70,20]}"#));
     assert!(all.contains(r#"{"locked":null}"#), "{all}");
+    assert!(all.contains(r#"{"history":true}"#), "tmux sent the earlier lines, so the page scrolls: {all}");
     ws.send(Message::binary(&b"echo on$((40+2))e \xc3\xa9\r"[..])).unwrap();
     read(&mut ws, |t| t.contains("on42e é"));
 

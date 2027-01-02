@@ -1,5 +1,6 @@
 //! How sessions are arranged and named: each is in a project, optionally in a group inside it, or unsorted.
 //! A new session joins the project that its folder belongs to. A folder belongs to one project at most.
+use crate::link::{prefix, split};
 use crate::store::Store;
 use anyhow::{Result, bail};
 use rusqlite::OptionalExtension;
@@ -103,7 +104,8 @@ fn started_in(store: &Store) -> Result<HashMap<String, Inside>> {
             let (n, dirs) = out.entry(key).or_default();
             *n += 1;
             if let Some(d) = &dir {
-                dirs.entry(d.clone()).or_insert((0, joins)).0 += 1;
+                let machine = split(s).0.map(prefix).unwrap_or_default();
+                dirs.entry(machine + d).or_insert((0, joins)).0 += 1;
             }
         }
     }
@@ -170,7 +172,10 @@ pub fn names(store: &Store) -> Result<Value> {
     let inside = started_in(store)?;
     let more = |key: String, description: Option<String>| {
         let (sessions, dirs) = inside.get(&key).cloned().unwrap_or_default();
-        let folders: Vec<Value> = dirs.into_iter().map(|(path, (n, joins))| json!({"path": path, "sessions": n, "joins": joins})).collect();
+        let folders: Vec<Value> = dirs.into_iter().map(|(path, (n, joins))| {
+            let (machine, path) = split(&path);
+            json!({"path": path, "machine": machine.map(prefix).unwrap_or_default(), "sessions": n, "joins": joins})
+        }).collect();
         json!({"key": key, "description": description, "sessions": sessions, "folders": folders})
     };
     let with = |mut v: Value, rest: Value| {
@@ -700,9 +705,9 @@ mod tests {
     fn folders_come_from_the_sessions_inside() {
         let s = three();
         let get = |s: &Store| names(s).unwrap()["projects"][0].clone();
-        assert_eq!((&get(&s)["sessions"], &get(&s)["folders"]), (&json!(2), &json!([{"path": "/one", "sessions": 2, "joins": 1}])));
+        assert_eq!((&get(&s)["sessions"], &get(&s)["folders"]), (&json!(2), &json!([{"path": "/one", "machine": "", "sessions": 2, "joins": 1}])));
         go(&s, "session:c", "project:1");
-        assert_eq!(get(&s)["folders"], json!([{"path": "/one", "sessions": 2, "joins": 1}, {"path": "/two", "sessions": 1, "joins": 1}]));
+        assert_eq!(get(&s)["folders"], json!([{"path": "/one", "machine": "", "sessions": 2, "joins": 1}, {"path": "/two", "machine": "", "sessions": 1, "joins": 1}]));
         assert_eq!(names(&s).unwrap()["projects"][1]["folders"], json!([]));
 
         assert!(describe(&s, &Key::Project(1), " Checkout and taxes ").unwrap());

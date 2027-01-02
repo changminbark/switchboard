@@ -1,5 +1,5 @@
 // What an agent asks for, and the controls that answer it. The answer goes to the agent's waiting hook, never to its terminal.
-import { api, brief, h, headline, icon } from "./base.js";
+import { api, brief, elsewhere, h, headline, icon } from "./base.js";
 import { words } from "./markdown.js";
 
 const drafts = new Map(); // by request: what the user has chosen or written so far, kept across redraws
@@ -23,7 +23,7 @@ export function what(e) {
 export function controls(item, { answerable, redraw, done, toast, terminal, extra }) {
   const e = item.event;
   if (!answerable.includes(e.id)) {
-    return h("div", { className: "answer row-actions" }, h("span", { className: "hint" }, icon("terminal"), terminal ? "Answer it in the terminal below" : "Answer it in the agent's terminal"), extra);
+    return h("div", { className: "answer row-actions" }, h("span", { className: "hint" }, icon("terminal"), terminal ? "Answer it in the terminal below" : "Answer it in the agent's terminal" + elsewhere(e.session_id)), extra);
   }
   const d = draft(e.id);
   // A request can appear under the pointer just as the user clicks on the one before it.

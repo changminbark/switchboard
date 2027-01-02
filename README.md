@@ -11,7 +11,7 @@ It records what Claude Code and Codex report through their hooks and shows it in
 
 ## Quickstart
 
-You need macOS, [Claude Code](https://code.claude.com) or the [Codex CLI](https://github.com/openai/codex), and [Rust](https://rustup.rs) 1.89 or newer.
+You need macOS or Linux, [Claude Code](https://code.claude.com) or the [Codex CLI](https://github.com/openai/codex), and [Rust](https://rustup.rs) 1.89 or newer.
 
     make install    # builds sb, shows the exact change to your agents' settings, then asks
     make start      # runs the daemon in the background
@@ -115,6 +115,23 @@ Keys: `Enter` open, `n` next item, `q` queue, `d` dismiss or mark reviewed, `t` 
 
 **Mute all**, near the bottom of the sidebar, holds every session back, as if you focused on nothing. Only critical approvals still appear in the queue, and they notify you only if you turned that on in Settings. Press it again to unmute and return to what you were focused on. Focusing on something also unmutes.
 
+## Several machines
+
+See the agents of your other machines on this page too. Each machine needs its own Switchboard: install and start it there as in the [Quickstart](#quickstart). Then, here, use the name you give to `ssh`:
+
+    sb machine add gpu-box       # connects, and says what to do if it cannot
+    sb machine list              # how each connection is
+    sb machine remove gpu-box    # disconnects. What was copied stays here, and your rules there
+
+Its sessions join the map and the queue, and every card then shows its machine. It goes through your own SSH settings and keys, so `ssh gpu-box` must work without asking for a password. Nothing listens on a port.
+
+- **You cannot answer them here yet.** A request shows up in the queue, but you answer it in the agent's terminal on that machine.
+- **If the connection drops,** its cards say "last known", and its agents carry on. It reconnects by itself and catches up on everything it missed.
+- **Risk rules:** your changes on this page's Rules apply on every connected machine, and replace the ones made on its own page.
+- **The same repository on two machines** counts as two folders. Drag the first session from the new one into your project, and later ones follow.
+- **Files and raw payloads** stay on that machine until you open them, so you need the connection to see them the first time. Sessions there are saved to the Archive only when you press the button.
+- **After an update,** run `make install restart` on each machine.
+
 ## Good to know
 
 - **If the daemon is stopped,** your agents carry on as normal, but what happens meanwhile is not recorded.
@@ -125,7 +142,7 @@ Keys: `Enter` open, `n` next item, `q` queue, `d` dismiss or mark reviewed, `t` 
 - **The Archive** saves words and a list of actions, not tool output. It reads the agent's own transcript, so save a session before the agent deletes it. Removing an entry does not delete the session. Taking a session out with the button in its panel can be undone for 30 days, but **Remove from Archive** on the Archive page is final.
 - **Your data** stays in `~/.switchboard`, readable only by you. Known secret formats are removed before saving, which cannot catch every secret. What you delete, and unpinned sessions without activity for 14 days, go to the Trash. After 30 days there, all that was recorded about them is erased and overwritten.
 - **Codex support is new** and tested less than Claude Code: see `docs/codex.md`. A failed Codex command can take 5 seconds to show as failed, and Codex does not share its compaction summaries or say which instruction files it loaded.
-- Works on macOS. On Linux the tests pass, but it has not been used with real agents. The desktop and IDE versions of Codex are untested.
+- Works on macOS and Linux. On Linux it was tried with Claude Code on Ubuntu 24.04, but not with Codex. The desktop and IDE versions of Codex are untested.
 
 ## Development
 
@@ -136,7 +153,7 @@ Debug builds read the UI from `ui/` on each request, so you can edit it and relo
 
 `src/terminal/` holds one module per multiplexer. The terminal on the page is [xterm.js](https://xtermjs.org) 6.0.0 (MIT license), kept in `ui/vendor/` and drawn with WebGL.
 
-`src/adapter/` holds one module per agent, tested by replaying the recordings in `tests/fixtures/`. `docs/claude-code.md` and `docs/codex.md` list what the hooks of Claude Code and Codex do and do not guarantee, and `docs/database.md` describes the database. `SPEC.md` has the design and the progress so far.
+`src/link/` connects machines. `src/adapter/` holds one module per agent, tested by replaying the recordings in `tests/fixtures/`. `docs/claude-code.md` and `docs/codex.md` list what the hooks of Claude Code and Codex do and do not guarantee, and `docs/database.md` describes the database. `SPEC.md` has the design and the progress so far.
 
 `make test` also runs on macOS and Linux for each pull request and each push to `main`.
 

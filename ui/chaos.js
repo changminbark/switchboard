@@ -1,5 +1,5 @@
 // Chaos mode: every session's terminal at once, in tiles, with a tab for each project. Takes the place of the map.
-import { agentMark, api, brief, h, icon, inside, keysOf, label, name, sessionUrl, statusOf } from "./base.js";
+import { agentMark, api, brief, elsewhere, h, icon, inside, keysOf, label, name, sessionUrl, statusOf, where } from "./base.js";
 import { words } from "./markdown.js";
 import { answering, asker, asks, controls, what } from "./requests.js";
 import { Live } from "./terminal.js";
@@ -105,7 +105,7 @@ class Pane {
     const st = statusOf(n.status, n.level);
     this.el.setAttribute("aria-label", label(n));
     this.el.dataset.tone = st.tone;
-    this.head.replaceChildren(h("span", { className: "tile small " + st.tone, title: st.hint }, icon(st.icon)), h("strong", { title: n.goal }, label(n, 70)), h("span", { className: "dim" }, [n.group && name("group:" + n.group), st.label].filter(Boolean).join(" · ")), agentMark(n));
+    this.head.replaceChildren(h("span", { className: "tile small " + st.tone, title: st.hint }, icon(st.icon)), h("strong", { title: n.goal }, label(n, 70)), h("span", { className: "dim" }, [n.group && name("group:" + n.group), st.label, where(this.id)].filter(Boolean).join(" · ")), agentMark(n));
     const item = box.items.find((i) => i.event.session_id === this.id && (i.kind === "approval" || i.kind === "question"));
     if (!(item && this.asked === item.event.id && answering(this.ask))) this.request(item, n, box);
     if (n.terminal && !this.live) { this.live = new Live(this.id, { keys, toast: context.toast }); this.body.replaceChildren(this.live.el); }
@@ -129,17 +129,17 @@ class Pane {
   async words() {
     const c = await api(`/sessions/${encodeURIComponent(this.id)}/card`).catch(() => null);
     if (!c || this.live || this.gone) return;
-    this.body.replaceChildren(exchange(c));
+    this.body.replaceChildren(exchange(c, this.id));
   }
 
   dispose() { this.gone = true; this.live?.dispose(); this.el.remove(); }
 }
 
 /** What was said last, and why there is no terminal. */
-export function exchange(c) {
+export function exchange(c, id) {
   const ask = c.latest_ask?.text || c.goal?.text;
   return h("div", { className: "exchange" }, ask && [h("h4", {}, "You"), h("div", {}, words(ask))], c.last_message && [h("h4", {}, "Agent"), h("div", {}, words(c.last_message))],
-    h("p", { className: "dim small" }, c.status === "ended" ? "This session has ended." : "No live terminal. Start the agent in herdr or tmux to type to it here."));
+    h("p", { className: "dim small" }, c.status === "ended" ? "This session has ended." : elsewhere(id) ? `Its terminal is${elsewhere(id)}.` : "No live terminal. Start the agent in herdr or tmux to type to it here."));
 }
 
 const urgency = (i) => (i.level === "critical" ? -1 : ["approval", "question", "failure", "finished"].indexOf(i.kind));

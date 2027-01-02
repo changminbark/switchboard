@@ -1,9 +1,11 @@
 //! The daemon's HTTP API and the static UI files. Loopback only.
-use crate::daemon::{App, now, rulesets};
+use crate::daemon::{App, Conversation, now, rulesets};
 use crate::event::Level;
 use crate::layout::{self, Key};
 use crate::risk::{Changes, Own, Rulesets, SetChange};
 use crate::requests::{self, Refused};
+use crate::link::hub::{self, Unanswered};
+use crate::link::{self, Ask};
 use crate::{adapter, archive, attention, changes, terminal, trash, views};
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Path, Query, Request, State};
@@ -67,6 +69,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/sessions/{id}/open", post(open))
         .route("/sessions/{id}/note", post(note))
         .route("/events/{id}", get(async |State(a): Ctx, Path(id): Path<i64>| found(views::event(&a.store(), id)?)))
+        .route("/events/{id}/raw", get(raw))
         .route("/events/{id}/clear", post(clear))
         .route("/events/{id}/answer", post(answer))
         .route("/sessions/{id}/terminal", get(live))
@@ -165,6 +168,7 @@ async fn inbox(State(a): Ctx) -> Reply {
     v["attention"] = serde_json::to_value(attention::load(&store, now)?)?;
     v["names"] = layout::names(&store)?;
     v["answerable"] = json!(a.requests.answerable());
+    v["machines"] = json!(hub::shown(&a, &store)?);
     for flag in ["archive_all", "focus_hides", "auto_projects"] {
         v[flag] = json!(store.setting(flag)?.as_deref() == Some("1"));
     }
@@ -205,15 +209,59 @@ struct Changed {
 }
 
 async fn what_changed(State(a): Ctx, Path(id): Path<String>, Query(c): Query<Changed>) -> Reply {
+    // The versions of another machine's files are fetched the first time I look.
+    let (machine, _) = link::split(&id);
+    let mut away = None;
+    if let Some(machine) = machine {
+        let missing = changes::missing(&a.store(), &id, c.since, c.call)?;
+        for some in missing.into_iter().collect::<Vec<_>>().chunks(16) {
+            let sent = futures_util::future::join_all(some.iter().map(|hash| a.links.ask(machine, Ask::Blob(hash.clone())))).await;
+            for (hash, sent) in some.iter().zip(sent) {
+                match sent {
+                    Ok(body) => changes::fetched(&a.store(), &id, hash, &body)?,
+                    Err(Unanswered::Away) => away = Some(hub::named(&a.store(), machine)?),
+                    Err(Unanswered::No(_)) => {} // no longer kept there either
+                }
+            }
+            if away.is_some() {
+                break;
+            }
+        }
+    }
     let found = tokio::task::spawn_blocking(move || {
         let found = changes::load(&a.store(), &id, c.since, c.call)?;
         anyhow::Ok(changes::show(found))
     });
-    found.await?.map(Json).map_err(Into::into)
+    let mut v = found.await??;
+    v["away"] = json!(away);
+    Ok(Json(v))
+}
+
+/// The machine's own answer to what only it can know.
+async fn ask(a: &App, machine: i64, what: Ask) -> Result<Value, Fail> {
+    a.links.ask(machine, what).await.map_err(|e| {
+        let why = match e {
+            Unanswered::Away => hub::named(&a.store(), machine).unwrap_or_default() + " is not connected, and this is only there.",
+            Unanswered::No(why) => format!("Could not get this: {why}."),
+        };
+        Fail(StatusCode::CONFLICT, why)
+    })
+}
+
+/// The raw payload behind an event.
+async fn raw(State(a): Ctx, Path(id): Path<i64>) -> Reply {
+    let e = a.store().event(id)?.ok_or_else(|| Fail(StatusCode::NOT_FOUND, "not found".into()))?;
+    if let Some((Some(machine), Ok(there))) = e.origin.as_deref().map(link::split).map(|(m, id)| (m, id.parse())) {
+        return Ok(Json(ask(&a, machine, Ask::Raw(there)).await?));
+    }
+    found(a.store().raw(e.raw_ref)?.and_then(|r| serde_json::from_str::<Value>(&r).ok()))
 }
 
 /// Every file of the worktrees that the session changed something in.
 async fn files(State(a): Ctx, Path(id): Path<String>) -> Reply {
+    if let (Some(machine), there) = link::split(&id) {
+        return Ok(Json(ask(&a, machine, Ask::Files(there.into())).await?));
+    }
     let found = tokio::task::spawn_blocking(move || {
         let roots = changes::roots(&a.store(), &id)?;
         anyhow::Ok(changes::listings(roots))
@@ -221,9 +269,19 @@ async fn files(State(a): Ctx, Path(id): Path<String>) -> Reply {
     found.await?.map(Json).map_err(Into::into)
 }
 
+#[derive(Deserialize)]
+struct Origin {
+    /// The session it is from, which can be on another machine.
+    session: Option<String>,
+}
+
 /// A kept version of a file. It is the agent's, so the browser must never run or show it by itself.
-async fn blob(State(a): Ctx, Path(hash): Path<String>) -> Result<Response, Fail> {
-    let Some(body) = changes::blob(&a.store(), &hash)? else { return Err(Fail(StatusCode::NOT_FOUND, "no longer kept".into())) };
+async fn blob(State(a): Ctx, Path(hash): Path<String>, Query(from): Query<Origin>) -> Result<Response, Fail> {
+    let mut body = changes::blob(&a.store(), &hash)?;
+    if let (None, Some(machine)) = (&body, from.session.as_deref().and_then(|s| link::split(s).0)) {
+        body = Some(changes::checked(&hash, &ask(&a, machine, Ask::Blob(hash.clone())).await?)?);
+    }
+    let Some(body) = body else { return Err(Fail(StatusCode::NOT_FOUND, "no longer kept".into())) };
     let headers = [(header::CONTENT_TYPE, "application/octet-stream"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff"), (header::CONTENT_DISPOSITION, "attachment"), (header::CACHE_CONTROL, "no-store")];
     Ok((headers, body).into_response())
 }
@@ -604,7 +662,15 @@ async fn archive_add(State(a): Ctx, Json(n): Json<NewEntry>) -> Reply {
     let id = match n {
         NewEntry::Session { session_id } => {
             let app = a.clone();
-            tokio::task::spawn_blocking(move || app.archive(&session_id, false)).await??.ok_or_else(|| {
+            let sent = match link::split(&session_id) {
+                (Some(machine), there) => Some(ask(&a, machine, Ask::Conversation(there.into())).await?),
+                _ => None,
+            };
+            let saving = tokio::task::spawn_blocking(move || match sent {
+                Some(sent) => app.save(&session_id, Conversation { transcript: None, messages: archive::received(&sent) }, false),
+                None => app.archive(&session_id, false),
+            });
+            saving.await??.ok_or_else(|| {
                 Fail(StatusCode::CONFLICT, "Could not save: the agent has no transcript for this conversation yet, or has already deleted it.".into())
             })?
         }

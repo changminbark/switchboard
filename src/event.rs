@@ -114,7 +114,7 @@ pub struct ToolAction {
     pub scratch: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Event {
     pub id: i64,
     pub host_id: String,
@@ -137,6 +137,9 @@ pub struct Event {
     pub raw_ref: i64,
     /// The event this one completes: a tool's start, a request, or a question.
     pub ref_id: Option<i64>,
+    /// Its id on the machine it was copied from, with that machine's prefix (`link::prefix`). None if it happened here.
+    #[serde(skip)]
+    pub origin: Option<String>,
 }
 
 impl Event {

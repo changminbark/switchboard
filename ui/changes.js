@@ -1,5 +1,5 @@
 // The Changes tab: what a session changed, by file and function, and the calls and prompts behind each.
-import { api, auth, brief, clock, count, describe, fold, foldAll, h, icon, open, sessionUrl } from "./base.js";
+import { api, auth, brief, clock, count, describe, elsewhere, fold, foldAll, h, icon, open, sessionUrl } from "./base.js";
 import { tree } from "./tree.js";
 
 const enc = encodeURIComponent;
@@ -29,8 +29,9 @@ const KINDS = { function: "fn", struct: "struct", enum: "enum", trait: "trait", 
 export const partName = (p) => (p.parent && p.kind !== "other" ? `${p.parent}::${p.name}` : p.name);
 const sign = (change) => { const [ico, label, tone] = SIGNS[change] || SIGNS.modified; return h("span", { className: "mini " + tone, title: label }, icon(ico)); };
 
-function diff(d) {
-  if (!d) return h("p", { className: "dim small" }, "The two versions are no longer kept. They are deleted after 30 days.");
+/** `away` is the machine that has the versions, if it cannot be reached. */
+function diff(d, away) {
+  if (!d) return h("p", { className: "dim small" }, away ? `The two versions are on ${away}, which is not connected.` : "The two versions are no longer kept. They are deleted after 30 days.");
   if (!d.lines.length) return h("p", { className: "dim small" }, "No visible difference. Secrets are hidden before anything is compared.");
   return [h("div", { className: "diff", tabIndex: 0, role: "region", "aria-label": "Line by line" }, d.lines.map((l) => (l ? h("div", { className: { "+": "add", "-": "del" }[l[0]] || "" }, h("i", {}, l[1]), h("b", {}, l[0]), h("code", {}, l[2])) : h("div", { className: "skip" }, "⋯")))),
     d.cut > 0 && h("p", { className: "dim small" }, `${count(d.cut, "more line")} not shown.`)];
@@ -49,31 +50,31 @@ function behind(id, v, file, calls) {
   })));
 }
 
-async function bytes(hash) {
-  const r = await fetch(`/api/v1/blobs/${enc(hash)}`, { headers: auth });
-  if (!r.ok) throw new Error("This version is no longer kept.");
+async function bytes(id, hash) {
+  const r = await fetch(`/api/v1/blobs/${enc(hash)}?session=${enc(id)}`, { headers: auth });
+  if (!r.ok) throw new Error(r.status === 404 ? "This version is no longer kept." : (await r.json()).error);
   return r.arrayBuffer();
 }
 const base = (path) => path.split("/").pop();
 const IMAGES = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
 const pictures = new Map(); // hash -> data URL
 
-function download(context, path, hash) {
+function download(context, id, path, hash) {
   return h("button", { className: "icon-btn", title: "Download this version", "aria-label": `Download ${base(path)}`, onclick: async () => {
     try {
-      const url = URL.createObjectURL(new Blob([await bytes(hash)], { type: "application/octet-stream" }));
+      const url = URL.createObjectURL(new Blob([await bytes(id, hash)], { type: "application/octet-stream" }));
       h("a", { href: url, download: base(path) }).click();
       setTimeout(() => URL.revokeObjectURL(url), 10_000);
     } catch (e) { context.toast(e.message); }
   } }, icon("download"));
 }
 /** Only formats that cannot hold scripts. */
-function picture(context, path, hash) {
+function picture(context, id, path, hash) {
   const type = IMAGES[path.split(".").pop().toLowerCase()];
   if (!type || !hash) return null;
   return fold("pic" + hash, "Show the picture", () => {
     if (pictures.has(hash)) return h("img", { className: "picture", src: pictures.get(hash), alt: base(path) });
-    bytes(hash).then((b) => new Promise((done) => { const r = new FileReader(); r.onload = () => done(r.result); r.readAsDataURL(new Blob([b], { type })); }))
+    bytes(id, hash).then((b) => new Promise((done) => { const r = new FileReader(); r.onload = () => done(r.result); r.readAsDataURL(new Blob([b], { type })); }))
       .then((url) => { pictures.set(hash, url); context.refresh(); }, (e) => context.toast(e.message));
     return h("p", { className: "dim small" }, "Loading…");
   });
@@ -89,7 +90,7 @@ function part(id, v, file, p, at) {
   if (here && !open.has("-" + key)) open.add(key);
   const was = p.change === "renamed" && p.old_name ? ` from ${p.old_name}` : "";
   return h("li", { className: here ? "here" : "" }, fold(key, h("span", { className: "part" }, sign(p.change), KINDS[p.kind] && h("span", { className: "dim kind" }, KINDS[p.kind]), h("code", {}, partName(p)), (was || p.cosmetic) && h("span", { className: "dim small" }, was || "layout or comments only"), h("span", { className: "tail" }, flagChips(p.flags), size(p.diff))),
-    () => [diff(p.diff), behind(id, v, file, p.by)]));
+    () => [diff(p.diff, v.away), behind(id, v, file, p.by)]));
 }
 
 let arrived = null; // the place in the address that was already unfolded
@@ -101,18 +102,18 @@ function card(context, id, v, f, at, inTree) {
   const parts = f.entities.map((p) => `c${id}${address(f, p)}`);
   const rust = f.entities.length > 0;
   const here = at === f.path;
-  const lines = () => [diff(f.expired ? null : f.diff), !rust && behind(id, v, f, [...f.by].reverse())];
+  const lines = () => [diff(f.expired ? null : f.diff, v.away), !rust && behind(id, v, f, [...f.by].reverse())];
   if (here && !rust && !open.has("-" + key)) open.add(key);
   const note = (text) => h("p", { className: "dim small note" }, text);
   const kept = f.binary || f.withheld;
   return h("section", { className: "changed-file" + (here && !inTree ? " here" : "") },
-    h("header", {}, inTree ? h("span", { className: "dim small" }, f.name) : [sign(f.status), h("h3", { title: f.path }, h("code", {}, f.name))], h("span", { className: "tail" }, flagChips(f.flags, true), !inTree && !kept && !f.expired && size(f.diff), f.binary && f.after && download(context, f.path, f.after), parts.length > 1 && foldAll("all in this file", parts, [key], context.refresh))),
+    h("header", {}, inTree ? h("span", { className: "dim small" }, f.name) : [sign(f.status), h("h3", { title: f.path }, h("code", {}, f.name))], h("span", { className: "tail" }, flagChips(f.flags, true), !inTree && !kept && !f.expired && size(f.diff), f.binary && f.after && download(context, id, f.path, f.after), parts.length > 1 && foldAll("all in this file", parts, [key], context.refresh))),
     f.unsure && note(`Possibly not all from this session: ${f.unsure}.`),
     f.gap && note("Something else also changed this file in between, such as you or another session. That is included here."),
     f.withheld && note(`Its contents were not saved, because ${f.withheld}.`),
     f.broken && note("The code is not complete at the moment, so its functions cannot be compared yet."),
     rust && h("ul", { className: "parts" }, f.entities.map((p) => part(id, v, f, p, at))),
-    f.binary && picture(context, f.path, f.after),
+    f.binary && picture(context, id, f.path, f.after),
     kept ? behind(id, v, f, [...f.by].reverse()) : fold(key, rust ? "The whole file, line by line" : "Line by line", lines));
 }
 
@@ -146,8 +147,8 @@ export async function changes(context, id, query, c) {
     v.more > 0 && h("p", { className: "dim small" }, `${count(v.more, "more file")} changed by a call that changed very many.`),
     v.saved.length > 0 && h("section", { className: "saved" }, h("h2", {}, "Saved files", h("span", { className: "dim small" }, "written outside the project, and kept here for 30 days")), h("ul", {}, v.saved.map((s) => {
       const e = v.calls[s.call]?.event;
-      return h("li", {}, h("div", {}, icon("note"), h("span", { className: "grow", title: s.path }, base(s.path)), h("span", { className: "dim small" }, s.withheld ? "not saved" : s.size == null ? "no longer kept" : bytesText(s.size)), e && h("a", { className: "icon-btn", href: sessionUrl(id, "timeline", { focus: e.id }), title: "See the call that made it", "aria-label": "See the call that made it" }, icon("clock")), s.size != null && download(context, s.path, s.hash)),
-        s.withheld && h("p", { className: "dim small" }, `Not saved, because ${s.withheld}.`), s.size != null && picture(context, s.path, s.hash));
+      return h("li", {}, h("div", {}, icon("note"), h("span", { className: "grow", title: s.path }, base(s.path)), h("span", { className: "dim small" }, s.withheld ? "not saved" : s.away ? elsewhere(id).trim() : s.size == null ? "no longer kept" : bytesText(s.size)), e && h("a", { className: "icon-btn", href: sessionUrl(id, "timeline", { focus: e.id }), title: "See the call that made it", "aria-label": "See the call that made it" }, icon("clock")), (s.size != null || s.away) && download(context, id, s.path, s.hash)),
+        s.withheld && h("p", { className: "dim small" }, `Not saved, because ${s.withheld}.`), (s.size != null || s.away) && picture(context, id, s.path, s.hash));
     }))),
     !v.files.length && !v.saved.length && h("p", { className: "dim" }, !all ? "No changed files since you last reviewed." : "No changed files. Files changed before Switchboard could compare versions are listed in the timeline."),
   ];

@@ -105,7 +105,11 @@ impl Rulesets {
         let one = |changes| Rulesets { using: 0, sets: vec![Ruleset { name: "Default".into(), changes }] };
         let Some(s) = saved else { return Ok(one(Changes::default())) };
         // Before there were rulesets, the changes were saved on their own.
-        Ok(serde_json::from_str(s).or_else(|_| serde_json::from_str(s).map(one))?)
+        let sets: Rulesets = serde_json::from_str(s).or_else(|_| serde_json::from_str(s).map(one))?;
+        if sets.using >= sets.sets.len() {
+            bail!("the ruleset in use is missing");
+        }
+        Ok(sets)
     }
     pub fn name(&self) -> &str {
         &self.sets[self.using].name

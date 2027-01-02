@@ -1,7 +1,7 @@
 // The map: a frame per project, groups inside it, a card per session, and its subagents wired underneath.
 // Unsorted sessions are cards without a frame around them.
 // Everything has a fixed place, so a card can change state without moving.
-import { UNSORTED, agentMark, agentName, ago, colorOf, description, folder, go, h, icon, inFocus, keysOf, kindOf, label, name, placeUrl, position, sessionTip, sessionUrl, size, statusOf } from "./base.js";
+import { UNSORTED, agentMark, agentName, ago, colorOf, description, folder, go, h, icon, inFocus, keysOf, kindOf, label, machineMark, machineOf, name, placeUrl, position, sessionTip, sessionUrl, size, statusOf, where } from "./base.js";
 import * as dnd from "./drag.js";
 
 const W = 264, H = 124, GAP = 20, PAD = 20, HEAD = 48, SUB_H = 38, SUB_GAP = 8, SUB_IN = 34, FRAME_GAP = 36, GROUP_PAD = 14, GROUP_HEAD = 42, MAX_SUBS = 5, SNAP = 18, EMPTY_H = 64;
@@ -224,9 +224,9 @@ function bin(key, text, style = {}) {
 
 function card(s, x, y, dim, selected) {
   const st = statusOf(s.status, s.level);
-  return h("a", { className: `node ${st.tone}${dim ? " dim" : ""}${selected ? " selected" : ""}${s.visiting ? " visiting" : ""}`, href: sessionUrl(s.session_id), "data-node": s.session_id, "data-key": "session:" + s.session_id, "data-tint": s.color, title: sessionTip(s, label(s)),
-    "aria-label": [`${st.label}: ${label(s)}`, name(keysOf(s).project), agentName(s)].join(", "), style: { left: x + "px", top: y + "px", width: W + "px", height: H + "px" } },
-    h("div", { className: "node-title" }, label(s)),
+  return h("a", { className: `node ${st.tone}${dim ? " dim" : ""}${selected ? " selected" : ""}${s.visiting ? " visiting" : ""}${machineOf(s.session_id).up ? "" : " away"}`, href: sessionUrl(s.session_id), "data-node": s.session_id, "data-key": "session:" + s.session_id, "data-tint": s.color, title: sessionTip(s, label(s)),
+    "aria-label": [`${st.label}: ${label(s)}`, name(keysOf(s).project), agentName(s), where(s.session_id)].filter(Boolean).join(", "), style: { left: x + "px", top: y + "px", width: W + "px", height: H + "px" } },
+    h("div", { className: "node-title" }, label(s)), machineMark(s.session_id),
     h("div", { className: "node-foot" }, h("span", { className: "chip " + st.tone, title: st.hint }, icon(st.icon), st.label), h("span", { className: "dim foot-end" }, s.visiting && h("span", { className: "pin", title: "Hidden, closed or inactive: it is only here while it is open. Pin it in its panel to keep it here" }, icon("hide")), s.pinned && h("span", { className: "pin", title: "Pinned: it stays on the canvas, whatever its age. Change that in its panel" }, icon("pin")), agentMark(s), ago(s.since))));
 }
 

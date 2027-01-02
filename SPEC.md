@@ -16,7 +16,7 @@ Running agents on different tasks makes me the bottleneck. Every switch costs me
 
 ## Status
 
-Updated 2027-01-01. Tested on macOS with Claude Code 2.1.358 and Codex CLI 0.180.0. On Linux the tests pass, but it has not been used with real agents.
+Updated 2027-01-01. Tested on macOS with Claude Code 2.1.358 and Codex CLI 0.180.0. On Linux (Ubuntu 24.04) it was tried with real Claude Code sessions, in tmux and herdr, but not with Codex.
 
 | Milestone | Status |
 |---|---|
@@ -25,7 +25,7 @@ Updated 2027-01-01. Tested on macOS with Claude Code 2.1.358 and Codex CLI 0.180
 | M2: read-only, Codex | Built. Tested mostly against a scripted stand-in for the model, and not in daily use (`docs/codex.md`) |
 | M3: semantic changes | Done. Not tested with real Codex |
 | M4: respond | Done. Tried with real Claude Code sessions in tmux and herdr, not yet in daily use. Codex is answered in its terminal |
-| M5: multiple machines | Not started |
+| M5: multiple machines | Steps 1 and 2 of 5 are done: Linux with real agents, and sessions of all machines on one map and in one queue. Tried between a Mac and a Linux machine, not yet in daily use. Agents on another machine are still answered there |
 | M6: desktop app | Not started |
 | First public release | Not started |
 
@@ -83,7 +83,7 @@ Three separate interfaces, so a tool can implement any subset:
 The event log is append-only, and everything in the UI is derived from it. Only erasing a session from the Trash removes events. What I decide, such as names, places and reviews, is stored separately. `src/event.rs` defines the events and `docs/database.md` the tables.
 
 - A later discovery is a new event that refers to the earlier one. For example, Codex's hooks do not say that a command failed, so a `tool_error` follows its `tool_end` once the transcript shows it.
-- Every event has a `host_id`, for M5.
+- Every event has a `host_id`, the machine it happened on. Events copied from another machine are added the same way (see M5).
 
 ## What is built
 
@@ -242,13 +242,16 @@ So herdr says where the machines are, and Switchboard has its own link to each. 
 
 **The link:**
 - The hub, where I open the page, starts `ssh <machine> sb link` and talks to that machine's daemon through it. Nothing listens on a port, and my SSH config and keys are used as they are. Switchboard never asks for or stores a password.
-- I choose which machines to connect. Switchboard never installs itself on one. If `sb` is missing or too old there, it shows the command to run.
-- **Events:** every daemon already keeps its own. The hub asks for those after the last one it has, so nothing is lost while the link is down, and there is no separate queue.
+- I choose which machines to connect. Switchboard never installs itself on one. If `sb` is missing or too old there, or its daemon is not running, it says what to do.
+- **Events:** every daemon already keeps its own. The hub asks for those after the last one it has, so nothing is lost while the link is down, and there is no separate queue. It saves each batch together with how far it came, and no event can be saved twice.
 - **Terminals, and files for the Changes tab,** are fetched over the link only when I look at them.
 - **Answers and keys** go to the daemon where the agent runs. It applies the same checks as today, including the typing lock, so a slow network cannot approve anything.
 - **Link down:** its sessions show their last state as stale, and actions on them are disabled. The agents keep running and use their own prompts.
 - **Trust goes one way:** a machine can only report its own sessions and receive my answers. It cannot see or control other machines.
-- Projects, names and reviews are kept on the hub. A folder is then a machine and a path, so one project can span machines.
+- **Ids:** on the hub, the sessions, calls and folders of a machine get a prefix, such as `m1.`. So a machine cannot change another's sessions, even if it lies about an id.
+- **Risk rules:** the hub's apply everywhere. My changes from its Rules page are sent to each connected machine and replace the ones made on that machine's own page. A `rules.toml` there still applies underneath. Without the link, a machine keeps the last rules it got. Scoring happens there, where the files are.
+- Projects, names and reviews are kept on the hub. A folder is then a machine and a path, so one project can span machines. The same repository on a second machine is another folder: its first session goes to Unsorted, and I drag it into the project once.
+- Chosen over two other ways: reading the other machine's database file over SSH (simple, but it polls, and could not carry answers later), and sending its hooks straight to the hub (events are lost while the link is down).
 
 **On the map:**
 - Each card shows its machine, once there is more than one.
@@ -262,15 +265,13 @@ So herdr says where the machines are, and Switchboard has its own link to each. 
 - **Hide from map:** takes the machine's sessions off the map, out of the queue and out of Chaos mode until I show it again. It stays in the panel, faded. Its critical approvals still reach the queue
 
 **Order,** each step usable by itself:
-1. Linux with real agents, since most remote machines run it. File times there can be a few milliseconds behind the clock, so a change made right after a hook can be missed. Check that no agent is that fast
-2. the link, and sessions from all machines on one map and in one queue
+1. Done: Linux with real agents. File times there were up to 1.9 ms behind the clock, and the first change by a shell command came at least 9 ms after its hook, so none was missed (`docs/claude-code.md`)
+2. Done: the link, and sessions from all machines on one map and in one queue. Machines are added with `sb machine add`
 3. the Machines panel
 4. answers and terminals over the link
 5. lines between agents
 
-Until then, view a remote machine by forwarding its UI port over SSH, one tab per machine.
-
-To settle when this starts: whose changes to the risk rules apply on a remote machine, and how the same repository on two machines ends up in one project.
+Until step 4, agents on another machine are answered in their own terminal, or on that machine's own page by forwarding its port over SSH. Sessions there are saved to the Archive only by hand, not automatically.
 
 *Done when:* agents on a Mac and a Linux machine appear on one map and in one queue, and I can answer both and type to both. Dropping the network loses no events and approves nothing. An agent that starts another through herdr on the other machine is joined to it by a line.
 

@@ -81,9 +81,10 @@ pub trait TerminalControl: Send {
 }
 
 /// Finds a program even if the daemon was started with a short PATH.
-fn program(name: &str) -> PathBuf {
+pub fn program(name: &str) -> PathBuf {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let usual = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map(PathBuf::from);
+    let mine = crate::paths::home().map(|h| h.join(".local/bin")); // where herdr installs itself
+    let usual = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map(PathBuf::from).into_iter().chain(mine);
     std::env::split_paths(&path).chain(usual).map(|d| d.join(name)).find(|p| p.is_file()).unwrap_or_else(|| name.into())
 }
 

@@ -8,7 +8,7 @@ use crate::snapshot::{Call, Look, Named, Reads, Tracker};
 use crate::store::Store;
 use crate::requests::{self, Requests};
 use crate::terminal::{self, Pane};
-use crate::{adapter, api, archive, attention, changes, trash, views};
+use crate::{adapter, api, archive, attention, changes, link, trash, views};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -44,6 +44,8 @@ pub struct App {
     looks: mpsc::Sender<Job>,
     pub updates: broadcast::Sender<Value>,
     pub requests: Requests,
+    /// To my other machines.
+    pub links: link::hub::Links,
     /// When I last pressed Enter in a terminal on the page, by session.
     typed: Mutex<HashMap<String, i64>>,
     pub token: String,
@@ -51,6 +53,12 @@ pub struct App {
     /// Where the user's own rule file would be.
     pub rules_file: PathBuf,
     pub home: PathBuf,
+}
+
+/// What was said in a session, and the harness's file that says so, if it is on this machine.
+pub struct Conversation {
+    pub transcript: Option<String>,
+    pub messages: Vec<adapter::Message>,
 }
 
 /// How much of a transcript has been read.
@@ -69,16 +77,20 @@ enum Job {
     Other(Look),
 }
 
-/// A message on the socket. Out-of-tree event sources use the same format.
+/// A message on the socket. Out-of-tree event sources use the same format. Those that are not about a hook leave out
+/// most of it.
 #[derive(Deserialize)]
 struct Message {
     v: u32,
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
     harness: String,
+    #[serde(default)]
     ts: i64,
     /// Where the hook ran, if that was in a multiplexer.
     pane: Option<Value>,
+    #[serde(default)]
     payload: Value,
 }
 
@@ -93,7 +105,8 @@ struct Received {
 
 /// Reads a message, and the files that its tool call names. The agent waits until the connection closes, so these are
 /// the files just before or just after the call.
-async fn receive(mut conn: UnixStream, home: &std::path::Path, reads: &Reads, requests: &Requests) -> Result<Option<Received>> {
+async fn receive(mut conn: UnixStream, app: &Arc<App>, reads: &Reads) -> Result<Option<Received>> {
+    let (home, requests) = (&app.home, &app.requests);
     let mut buf = vec![];
     // One that never finishes must not hold up the others.
     tokio::time::timeout(READ_TIMEOUT, async {
@@ -110,8 +123,17 @@ async fn receive(mut conn: UnixStream, home: &std::path::Path, reads: &Reads, re
         return Ok(None); // someone only asked whether the daemon is running
     }
     let m: Message = serde_json::from_slice(&buf).context("bad message")?;
-    if m.v != SCHEMA_VERSION || m.kind != "hook" {
-        bail!("unsupported message: version {}, type {}", m.v, m.kind);
+    match (m.v, m.kind.as_str()) {
+        (SCHEMA_VERSION, "hook") => {}
+        (SCHEMA_VERSION, "link") => {
+            tokio::spawn(link::serve::serve(app.clone(), conn));
+            return Ok(None);
+        }
+        (SCHEMA_VERSION, "machine") => {
+            tokio::spawn(link::hub::command(app.clone(), m.payload, conn));
+            return Ok(None);
+        }
+        (v, kind) => bail!("unsupported message: version {v}, type {kind}"),
     }
     let all = adapter::all();
     let harness = all.iter().find(|h| h.id() == m.harness);
@@ -156,8 +178,8 @@ impl App {
         });
         match done {
             Ok(critical) => {
-                let shown = views::inbox(&store, now())?.items;
-                self.announce(&store, critical.into_iter().filter(|id| shown.iter().any(|i| i.event["id"] == *id)))?;
+                self.announce_open(&store, &critical)?;
+                self.links.rules_changed();
                 let _ = self.updates.send(json!({"type": "change", "session_id": null}));
                 Ok(before)
             }
@@ -176,6 +198,15 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// The same, for those that still wait for me.
+    pub fn announce_open(&self, store: &Store, critical: &[i64]) -> Result<()> {
+        if critical.is_empty() {
+            return Ok(());
+        }
+        let shown = views::inbox(store, now())?.items;
+        self.announce(store, critical.iter().copied().filter(|id| shown.iter().any(|i| i.event["id"] == *id)))
     }
 
     /// The pane of a session that still runs. Each pane belongs to the session that last reported from it.
@@ -336,8 +367,8 @@ impl App {
         }
     }
 
-    /// Saves a conversation to the archive. None if there is no transcript to save.
-    pub fn archive(&self, session: &str, auto: bool) -> Result<Option<i64>> {
+    /// What was said in a session, from the harness's own transcript. None if there is no such session.
+    pub fn conversation(&self, session: &str) -> Result<Option<Conversation>> {
         let last = self.store().events("id = (SELECT MAX(id) FROM events WHERE session_id = ? AND agent_id IS NULL)", &[&session])?.pop();
         let Some(last) = last else { return Ok(None) };
         let Some(raw) = self.store().raw(last.raw_ref)? else { return Ok(None) };
@@ -348,13 +379,25 @@ impl App {
         // Read without holding the store, since a long conversation is a large file.
         let text = path.and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
         let messages = harness.conversation(&String::from_utf8_lossy(&text));
+        Ok(Some(Conversation { transcript: path.map(str::to_owned), messages }))
+    }
+
+    /// Saves a conversation to the archive. None if there is no transcript to save.
+    pub fn archive(&self, session: &str, auto: bool) -> Result<Option<i64>> {
+        let Some(said) = self.conversation(session)? else { return Ok(None) };
+        self.save(session, said, auto)
+    }
+
+    pub fn save(&self, session: &str, said: Conversation, auto: bool) -> Result<Option<i64>> {
         let store = self.store();
-        if messages.is_empty() {
+        if said.messages.is_empty() {
             return if auto { Ok(None) } else { archive::put_back(&store, session) };
         }
+        let last = store.events("id = (SELECT MAX(id) FROM events WHERE session_id = ? AND agent_id IS NULL)", &[&session])?.pop();
+        let Some(last) = last else { return Ok(None) };
         let cwd = views::start_dir(&store, session)?;
-        let from = archive::Source { session, project: last.project.as_deref(), harness: Some(&last.harness), cwd, transcript: path };
-        archive::save(&store, &from, &messages, auto, now())
+        let from = archive::Source { session, project: last.project.as_deref(), harness: Some(&last.harness), cwd, transcript: said.transcript.as_deref() };
+        archive::save(&store, &from, &said.messages, auto, now())
     }
 
     /// Announces a break when one starts and something is waiting for it.
@@ -406,6 +449,7 @@ async fn serve(paths: &Paths, port: u16, home: PathBuf) -> Result<()> {
         looks,
         updates: broadcast::channel(256).0,
         requests,
+        links: link::hub::Links::default(),
         typed: Mutex::default(),
         token: paths.secret("token")?,
         port,
@@ -465,7 +509,7 @@ async fn serve(paths: &Paths, port: u16, home: PathBuf) -> Result<()> {
             match events.accept().await {
                 Ok((conn, _)) => {
                     let (app, seen) = (receiver.clone(), seen.clone());
-                    let reading = tokio::spawn(async move { receive(conn, &app.home, &seen, &app.requests).await });
+                    let reading = tokio::spawn(async move { receive(conn, &app, &seen).await });
                     if send.send(reading).await.is_err() {
                         return;
                     }
@@ -493,6 +537,8 @@ async fn serve(paths: &Paths, port: u16, home: PathBuf) -> Result<()> {
             }
         }
     });
+
+    link::hub::start(&app)?;
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     // Open UI streams never end on their own, so stop without waiting for them.

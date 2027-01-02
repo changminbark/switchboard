@@ -220,7 +220,8 @@ impl Ingest {
     /// level it had at the time. Returns the requests that have become critical.
     pub fn recheck(&mut self, store: &Store) -> Result<Vec<i64>> {
         let mut critical = vec![];
-        for request in store.open_requests(None)?.into_iter().filter(|r| r.kind == Kind::ApprovalRequested) {
+        // Another machine scores its own requests, since only it can see the files.
+        for request in store.open_requests(None)?.into_iter().filter(|r| r.kind == Kind::ApprovalRequested && r.origin.is_none()) {
             let mut same = store.events("tool_call_id = ? AND kind = 'tool_start'", &[&request.tool_call_id])?;
             same.push(request);
             for e in same {

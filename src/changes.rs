@@ -1,10 +1,12 @@
 //! What a session changed: each call's changes as events, and the versions of the files behind them.
 use crate::event::{Actor, Category, Draft, Event, Kind, Risk};
+use crate::link::split;
 use crate::redact;
 use crate::rust_flags::{self, Flag};
 use crate::snapshot::{self, Change, Content, Place};
 use crate::store::{Extra, Store};
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{OptionalExtension, params};
 use sem_core::git::types::{FileChange, FileStatus};
 use sem_core::model::change::ChangeType;
@@ -194,14 +196,58 @@ fn readable(b: &[u8]) -> Option<&str> {
     std::str::from_utf8(b).ok().filter(|t| !t.contains('\0'))
 }
 
+fn hash_of(body: &[u8]) -> String {
+    Sha256::digest(body).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn keep(store: &Store, body: &[u8]) -> Result<String> {
-    let hash: String = Sha256::digest(body).iter().map(|b| format!("{b:02x}")).collect();
+    let hash = hash_of(body);
     store.db.prepare_cached("INSERT OR IGNORE INTO blobs VALUES (?1, ?2)")?.execute(params![hash, body])?;
     Ok(hash)
 }
 
 pub fn blob(store: &Store, hash: &str) -> Result<Option<Vec<u8>>> {
     Ok(store.db.prepare_cached("SELECT body FROM blobs WHERE hash = ?")?.query_row([hash], |r| r.get(0)).optional()?)
+}
+
+/// A version as another machine sent it. The same hash can also stand for a file of this machine, so its contents must
+/// fit it.
+pub fn checked(hash: &str, sent: &Value) -> Result<Vec<u8>> {
+    let body = STANDARD.decode(sent.as_str().context("no contents")?)?;
+    if hash_of(&body) != hash {
+        bail!("the contents that arrived are not that version");
+    }
+    Ok(body)
+}
+
+/// Keeps such a version as long as the changes that need it.
+pub fn fetched(store: &Store, session: &str, hash: &str, sent: &Value) -> Result<()> {
+    let body = checked(hash, sent)?;
+    store.atomic(|| {
+        keep(store, &body)?;
+        for e in store.events("session_id = ?1 AND kind = 'code_changed'", &[&session])? {
+            if files_of(&e).iter().any(|f| [&f.before, &f.after].into_iter().flatten().any(|h| h == hash)) {
+                store.exec("INSERT OR IGNORE INTO blob_refs VALUES (?1, ?2)", &[&e.id, &hash])?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// The versions that a comparison needs and that are not here.
+pub fn missing(store: &Store, session: &str, since: i64, call: Option<i64>) -> Result<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    for n in load(store, session, since, call)?.files.iter().filter(|n| n.text.is_none()) {
+        if n.by.iter().any(|(_, f)| f.binary || f.withheld.is_some()) {
+            continue;
+        }
+        for h in [&n.before, &n.last.after].into_iter().flatten() {
+            if blob(store, h)?.is_none() {
+                out.insert(h.clone());
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Forgets versions that are 30 days old, and those that no event needs any more.
@@ -353,7 +399,7 @@ pub fn load(store: &Store, session: &str, since: i64, call: Option<i64>) -> Resu
                 let here = f.after.as_ref().map(|h| store.db.query_row("SELECT LENGTH(body) FROM blobs WHERE hash = ?", [h], |r| r.get::<_, i64>(0)).optional()).transpose()?.flatten();
                 out.saved.retain(|s: &Value| s["path"] != f.path.as_str()); // only the latest version
                 if f.status != "deleted" {
-                    out.saved.push(json!({"path": f.path, "hash": f.after, "size": here, "withheld": f.withheld, "binary": f.binary, "call": at, "ts": e.ts}));
+                    out.saved.push(json!({"path": f.path, "hash": f.after, "size": here, "withheld": f.withheld, "binary": f.binary, "call": at, "ts": e.ts, "away": here.is_none() && split(session).0.is_some()}));
                 }
                 continue;
             }

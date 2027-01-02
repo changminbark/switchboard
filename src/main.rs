@@ -8,6 +8,7 @@ mod event;
 mod ingest;
 mod install;
 mod layout;
+mod link;
 mod paths;
 mod redact;
 mod requests;
@@ -52,12 +53,29 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// Show the agents of your other machines on this one's page, over SSH
+    Machine {
+        #[command(subcommand)]
+        what: Machine,
+    },
+    /// Report to the machine that connected over SSH (used by `sb machine`, not by you)
+    Link,
     /// Open the page in your browser
     Open {
         /// Print the address instead, for another browser. It contains the token, so do not share it
         #[arg(long)]
         print: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum Machine {
+    /// Connect a machine, or try again at once. Use the name that `ssh` knows it by. It needs sb too
+    Add { name: String },
+    /// Disconnect a machine. What was copied from it stays
+    Remove { name: String },
+    /// Say how each connection is, and what to do about a problem
+    List,
 }
 
 fn main() -> Result<()> {
@@ -73,6 +91,12 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Daemon { port } => daemon::run(&paths, port),
         Command::Hook { .. } => unreachable!("handled above"),
+        Command::Link => link::run(&paths),
+        Command::Machine { what } => match &what {
+            Machine::Add { name } => link::command(&paths, "add", Some(name)),
+            Machine::Remove { name } => link::command(&paths, "remove", Some(name)),
+            Machine::List => link::command(&paths, "list", None),
+        },
         Command::Install { yes } => install::install(&paths, yes),
         Command::Uninstall { yes } => install::uninstall(&paths, yes),
         Command::Open { print } => open(&paths, print),

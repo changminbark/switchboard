@@ -34,7 +34,11 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn start(home: &Path) -> Self {
-        let mut child = sb(home, &["daemon", "--port", "0"]).stdout(Stdio::piped()).spawn().unwrap();
+        Daemon::start_with(home, &[])
+    }
+
+    pub fn start_with(home: &Path, env: &[(&str, &Path)]) -> Self {
+        let mut child = sb(home, &["daemon", "--port", "0"]).envs(env.iter().copied()).stdout(Stdio::piped()).spawn().unwrap();
         let mut line = String::new();
         BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
         assert!(!line.contains("token="), "the token must not end up in the log: {line}");

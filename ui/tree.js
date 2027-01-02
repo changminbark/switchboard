@@ -8,7 +8,7 @@ const base = (path) => path.split("/").pop();
 let last = {}; // the latest listing, as the panel is redrawn often
 async function listing(id, files) {
   const key = id + files.map((f) => f.status + f.path).join("\n");
-  if (last.key !== key || Date.now() - last.ts > 30_000) last = { key, ts: Date.now(), roots: await api(`/sessions/${encodeURIComponent(id)}/files`) };
+  if (last.key !== key || Date.now() - last.ts > 30_000) last = { key, ts: Date.now(), roots: await api(`/sessions/${encodeURIComponent(id)}/files`).catch(() => []) }; // without it, only what changed is shown
   return last.roots;
 }
 

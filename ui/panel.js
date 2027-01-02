@@ -1,5 +1,5 @@
 // The side panel: one session as a card first, with the timeline and the agent's state behind tabs.
-import { DID, agentMark, ago, api, brief, clock, colorOf, count, describe, description, duration, focusButton, fold, foldAll, folders, h, headline, icon, inside, keysOf, kept, kindOf, known, label, name, open, placeUrl, renameButton, renameIn, renamed, sessionTip, sessionUrl, since, size, statusOf } from "./base.js";
+import { DID, agentMark, ago, api, brief, clock, colorOf, count, describe, description, duration, elsewhere, focusButton, fold, foldAll, folders, h, headline, icon, inside, keysOf, kept, kindOf, known, label, lastSeen, machineMark, machineOf, name, open, placeUrl, renameButton, renameIn, renamed, sessionTip, sessionUrl, since, size, statusOf, where } from "./base.js";
 import { changedBy, changes as diffs, flagChips, partName, partUrl } from "./changes.js";
 import { drawLine } from "./line.js";
 import { formatting, words } from "./markdown.js";
@@ -124,7 +124,7 @@ async function now(id, query, c) {
     c.needs.length ? need(c.needs[0], c.needs.length - 1, id, c) : h("section", { className: "need calm" }, h("div", { className: "need-head" }, h("span", { className: "tile " + st.tone }, icon(st.icon)), h("div", {}, h("div", { className: "small dim" }, st.label), h("h2", {}, "Nothing needed from you")))),
     changes(id, c, [files, fails, compacted]),
     !c.terminal && !c.trashed && h("section", { className: "last" }, c.last_message && c.needs[0]?.kind !== "finished" && [h("h3", {}, "What it said last"), said("last" + id, c.last_message, null)],
-      h("p", { className: "dim small" }, icon("terminal"), c.status === "ended" ? "This session has ended, so there is no terminal." : "Start the agent in herdr or tmux to use its terminal here.")),
+      h("p", { className: "dim small" }, icon("terminal"), c.status === "ended" ? "This session has ended, so there is no terminal." : elsewhere(id) ? `Its terminal is${elsewhere(id)}.` : "Start the agent in herdr or tmux to use its terminal here.")),
     h("label", { className: "sticky", title: "Only you see this. It is here when you come back to the session" }, icon("note"), h("input", { id: "note", value: c.note || "", maxLength: 500, placeholder: "Leave yourself a note for next time", "aria-label": "Note to self", onchange: (e) => api(`/sessions/${enc(id)}/note`, { text: e.target.value }) })),
     c.incomplete && h("p", { className: "dim small" }, "Switchboard was not running when this session started, so the beginning is missing."),
   ];
@@ -135,7 +135,7 @@ async function now(id, query, c) {
 const CATEGORIES = ["user", "read", "edit", "execute", "network", "vcs", "delegate", "memory", "other"];
 
 function details(id, v, changed = []) {
-  const { event: e, intent, related, raw } = v;
+  const { event: e, intent, related } = v;
   const d = e.detail;
   const end = related.findLast((r) => r.ref_id === e.id && r.kind.startsWith("tool_"));
   const out = end?.detail || d;
@@ -149,7 +149,14 @@ function details(id, v, changed = []) {
     show("Error", out.error), show("Output", out.output),
     d.inferred && h("p", { className: "dim small" }, "You answered in the terminal. Switchboard worked this out from what happened next."),
     h("p", { className: "small dim" }, new Date(e.ts).toLocaleString(), end?.detail.duration_ms != null && ` · took ${duration(end.detail.duration_ms)}`, e.cwd && [" · in ", h("code", {}, e.cwd)]),
-    fold("raw" + e.id, "Raw payload", () => h("pre", {}, JSON.stringify(raw, null, 2))));
+    fold("raw" + e.id, "Raw payload", () => payload(e.id)));
+}
+const payloads = new Map();
+function payload(id) {
+  const el = h("pre", {}, payloads.get(id) || "Loading…");
+  const say = (text) => { el.textContent = text; };
+  if (!payloads.has(id)) api(`/events/${id}/raw`).then((raw) => { payloads.set(id, JSON.stringify(raw, null, 2)); say(payloads.get(id)); }, (e) => say(e.message));
+  return el;
 }
 
 function step(id, r, focus) {
@@ -308,6 +315,8 @@ const keeping = (id, now) => h("div", { className: "seg small", role: "group", "
   ["default", "Default", "On the canvas until it is closed or inactive for a day. After 14 days without activity it moves to the Trash"],
   ["hide", "Hide", "Off the canvas, unless something new happens in it. After 14 days without activity it moves to the Trash"],
 ].map(([v, text, hint]) => h("button", { title: hint, "aria-pressed": String(v === now), onclick: () => v !== now && context.keep(id, v) }, text)));
+/** Said where the machine of a session cannot be heard, as everything below is then how it was. */
+const lost = (m) => !m.up && h("div", { className: "notice" }, icon("away"), h("span", {}, m.removed ? `${m.name} was removed, so nothing new arrives from it.` : [`${m.name} is not connected, so this may be out of date. Its agents are not affected.${lastSeen(m)} `, h("code", {}, "sb machine list"), " says why."]));
 const isWide = (view) => wide ?? (view === "timeline" && layout === "line");
 const hasTerminal = (view, c) => !(view in { timeline: 1, state: 1, changes: 1 }) && c.terminal && !c.trashed;
 
@@ -378,7 +387,7 @@ function renderPlace(key, refresh) {
   const list = context.nodes().filter((n) => inside(key, n));
   const group = kindOf(key) === "group";
   const project = group && list.length ? keysOf(list[0]).project : null;
-  const row = (n) => { const st = statusOf(n.status, n.level); return h("a", { href: sessionUrl(n.session_id), title: sessionTip(n, label(n)) }, h("span", { className: "tile small " + st.tone, title: st.hint }, icon(st.icon)), h("span", { className: "grow" }, h("span", {}, label(n)), h("small", { className: "dim" }, `${st.label} · ${ago(n.since)}`)), agentMark(n)); };
+  const row = (n) => { const st = statusOf(n.status, n.level); return h("a", { href: sessionUrl(n.session_id), title: sessionTip(n, label(n)) }, h("span", { className: "tile small " + st.tone, title: st.hint }, icon(st.icon)), h("span", { className: "grow" }, h("span", {}, label(n)), h("small", { className: "dim" }, [st.label, where(n.session_id), ago(n.since)].filter(Boolean).join(" · "))), agentMark(n)); };
   const section = (title, note, ...inside) => h("section", { className: "members" }, h("h2", {}, title, h("span", { className: "dim small" }, note)), inside);
   // A dashed box, as on the map.
   const cluster = (g, rows) => h("div", { className: "members cluster", "data-tint": colorOf(g) }, h("h3", {}, h("a", { href: placeUrl(g), title: description(g) }, name(g)), h("span", { className: "dim small" }, count(rows.length, "session"))), rows.map(row));
@@ -401,7 +410,7 @@ function renderPlace(key, refresh) {
       !list.length && known(key) && h("p", { className: "dim" }, !size(key) ? "Nothing in it yet. Drag a session here, on the map or in the sidebar." : "No recent sessions here. The others appear with “Show all” on the map."),
       group && list.length > 0 && h("div", { className: "row-actions" }, h("button", { title: "Removes the group. Its sessions stay in the project", onclick: () => { location.hash = placeUrl(project); context.move(key, "apart"); } }, "Ungroup")),
       folders(key).length > 0 && section("Folders", group ? "where its sessions were started" : "new sessions started here join this project",
-        h("ul", { className: "folders" }, folders(key).map((f) => h("li", {}, icon("folder"), h("code", {}, f.path), h("span", { className: "dim small" }, [count(f.sessions, "session"), !group && f.joins && "project:" + f.joins !== key && `new ones join ${name("project:" + f.joins)}`].filter(Boolean).join(" · ")))))),
+        h("ul", { className: "folders" }, folders(key).map((f) => h("li", {}, icon("folder"), h("code", {}, f.path), h("span", { className: "dim small" }, [f.machine && where(f.machine), count(f.sessions, "session"), !group && f.joins && "project:" + f.joins !== key && `new ones join ${name("project:" + f.joins)}`].filter(Boolean).join(" · ")))))),
     ]));
   if (picking && !picking.shown) panel.querySelector("#group-name")?.focus();
   if (picking) picking.shown = true;
@@ -456,11 +465,11 @@ export async function render({ session: id, place, view, query }, refresh) {
         !c.trashed && deleteButton(key),
         h("button", { className: "icon-btn", title: "Wider or narrower", "aria-label": "Wider or narrower", onclick: () => { wide = !isWide(view); panel.classList.toggle("wide", wide); } }, icon("wide")),
         close()),
-      h("div", { className: "badges" }, h("span", { className: "chip " + st.tone, title: st.hint }, icon(st.icon), st.label), agentMark(c, true), !c.trashed && keeping(id, c.show)),
+      h("div", { className: "badges" }, h("span", { className: "chip " + st.tone, title: st.hint }, icon(st.icon), st.label), agentMark(c, true), machineMark(id), !c.trashed && keeping(id, c.show)),
       heading(key, c.name || start, c.name || "", start, c.cwd && `Started in ${c.cwd}`),
       long && fold("goal" + id, h("span", { className: "small" }, "Your words"), () => [["Latest ask", c.latest_ask?.text], ["Initial prompt", goal]].map(([title, text]) => text && [h("h4", {}, title), h("div", { className: "quote" }, words(text))])),
       h("nav", { className: "tabs", "aria-label": "Session views" }, tab("", "Now", "bell", "What it needs from you and what changed"), tab("timeline", "Timeline", "clock", "Everything that happened, step by step"), tab("changes", "Changes", "pencil", "What it changed, by file and function, and why"), tab("state", "State", "layers", "What the agent is probably working from: summaries, instruction files and its plan"))),
-    h("div", { className: "scroll" }, c.trashed && h("div", { className: "notice" }, icon("trash"), h("span", {}, "This session is in the Trash."), h("button", { onclick: () => context.restore(id) }, "Restore")), body));
+    h("div", { className: "scroll" }, c.trashed && h("div", { className: "notice" }, icon("trash"), h("span", {}, "This session is in the Trash."), h("button", { onclick: () => context.restore(id) }, "Restore")), lost(machineOf(id)), body));
   trim();
   const s = panel.querySelector(".scroll");
   const drawn = s.querySelector(".track");

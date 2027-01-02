@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Row, ToSql, params};
 use std::path::Path;
 
 /// Each entry upgrades the database by one version. Never edit one that has shipped; add another.
-const MIGRATIONS: [&str; 14] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14];
+const MIGRATIONS: [&str; 15] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15];
 
 const V1: &str = "
 CREATE TABLE raw (
@@ -152,6 +152,46 @@ CREATE INDEX blob_refs_hash ON blob_refs(hash);
 const V14: &str = "
 ALTER TABLE sessions ADD COLUMN pane TEXT;
 ALTER TABLE sessions ADD COLUMN reviewed INTEGER;
+";
+
+/// Several machines. `feed` lists every row that a hub copies from here, in the order in which it was added or last
+/// changed, so that one number says how far a hub has come. It is filled by triggers, because a row without its entry
+/// would never reach the hub. AUTOINCREMENT never gives out a number twice, even after the newest rows were erased.
+/// `settings.feed` tells this database from any other, for example after it was deleted and made again.
+/// `machines` are those that this one copies from: `copied` is how far, and `raw` stands in for their raw payloads,
+/// which stay there. `events.origin` is the id an event had on its own machine.
+const V15: &str = "
+CREATE TABLE feed (seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, row INTEGER NOT NULL, UNIQUE (kind, row));
+INSERT INTO feed (kind, row) SELECT 'event', id FROM events ORDER BY id;
+INSERT INTO feed (kind, row) SELECT 'text', rowid FROM texts ORDER BY rowid;
+INSERT INTO feed (kind, row) SELECT 'stated', rowid FROM stated ORDER BY rowid;
+INSERT INTO feed (kind, row) SELECT 'session', rowid FROM sessions WHERE context_used IS NOT NULL OR context_window IS NOT NULL;
+INSERT INTO feed (kind, row) SELECT 'risk', event_id FROM rechecked;
+CREATE TRIGGER feed_event AFTER INSERT ON events BEGIN
+  DELETE FROM feed WHERE kind = 'event' AND row = NEW.id; INSERT INTO feed (kind, row) VALUES ('event', NEW.id); END;
+CREATE TRIGGER feed_text AFTER INSERT ON texts BEGIN
+  DELETE FROM feed WHERE kind = 'text' AND row = NEW.rowid; INSERT INTO feed (kind, row) VALUES ('text', NEW.rowid); END;
+CREATE TRIGGER feed_text_more AFTER UPDATE ON texts BEGIN
+  DELETE FROM feed WHERE kind = 'text' AND row = NEW.rowid; INSERT INTO feed (kind, row) VALUES ('text', NEW.rowid); END;
+CREATE TRIGGER feed_stated AFTER INSERT ON stated BEGIN
+  DELETE FROM feed WHERE kind = 'stated' AND row = NEW.rowid; INSERT INTO feed (kind, row) VALUES ('stated', NEW.rowid); END;
+CREATE TRIGGER feed_stated_again AFTER UPDATE ON stated WHEN NEW.body IS NOT OLD.body BEGIN
+  DELETE FROM feed WHERE kind = 'stated' AND row = NEW.rowid; INSERT INTO feed (kind, row) VALUES ('stated', NEW.rowid); END;
+CREATE TRIGGER feed_session AFTER INSERT ON sessions WHEN NEW.context_used IS NOT NULL OR NEW.context_window IS NOT NULL BEGIN
+  DELETE FROM feed WHERE kind = 'session' AND row = NEW.rowid; INSERT INTO feed (kind, row) VALUES ('session', NEW.rowid); END;
+CREATE TRIGGER feed_session_more AFTER UPDATE ON sessions WHEN NEW.context_used IS NOT OLD.context_used OR NEW.context_window IS NOT OLD.context_window BEGIN
+  DELETE FROM feed WHERE kind = 'session' AND row = NEW.rowid; INSERT INTO feed (kind, row) VALUES ('session', NEW.rowid); END;
+CREATE TRIGGER feed_risk AFTER INSERT ON rechecked BEGIN
+  DELETE FROM feed WHERE kind = 'risk' AND row = NEW.event_id; INSERT INTO feed (kind, row) VALUES ('risk', NEW.event_id); END;
+CREATE TRIGGER feed_risk_again AFTER UPDATE ON rechecked BEGIN
+  DELETE FROM feed WHERE kind = 'risk' AND row = NEW.event_id; INSERT INTO feed (kind, row) VALUES ('risk', NEW.event_id); END;
+INSERT INTO settings VALUES ('feed', lower(hex(randomblob(16))));
+CREATE TABLE machines (
+  id INTEGER PRIMARY KEY, ssh TEXT NOT NULL, host_id TEXT, feed TEXT, copied INTEGER NOT NULL DEFAULT 0,
+  connect INTEGER NOT NULL DEFAULT 1, seen INTEGER, raw INTEGER REFERENCES raw(id)
+);
+ALTER TABLE events ADD COLUMN origin TEXT;
+CREATE UNIQUE INDEX events_origin ON events(origin) WHERE origin IS NOT NULL;
 ";
 
 pub struct Store {
@@ -327,6 +367,7 @@ fn event_row(r: &Row) -> rusqlite::Result<Event> {
         project: r.get("project")?,
         raw_ref: r.get("raw_ref")?,
         ref_id: r.get("ref_id")?,
+        origin: r.get("origin")?,
     })
 }
 

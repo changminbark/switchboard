@@ -1,4 +1,4 @@
-import { UNSORTED, agentMark, ago, api, auth, brief, colorOf, count, description, focusButton, folder, go, h, headline, icon, inFocus, inside, keepTip, kept, keysOf, kindOf, label, name, placeUrl, position, renameButton, renameIn, renamed, route, sessionTip, sessionUrl, setAgents, setNames, size, statusOf } from "./base.js";
+import { UNSORTED, agentMark, ago, api, auth, brief, colorOf, count, description, focusButton, folder, go, h, headline, icon, inFocus, inside, keepTip, kept, elsewhere, keysOf, kindOf, label, machineOf, name, placeUrl, position, renameButton, renameIn, renamed, route, sessionTip, sessionUrl, setAgents, setMachines, setNames, size, statusOf, where } from "./base.js";
 import * as canvas from "./canvas.js";
 import * as chaos from "./chaos.js";
 import { dragRows, setSpots } from "./drag.js";
@@ -23,6 +23,7 @@ async function load(open) {
   [box, nodes] = await Promise.all([api("/inbox"), api("/overview?" + new URLSearchParams({ all: showAll, ...(open && { open }) }))]);
   setNames(box.names);
   setAgents(box.harnesses);
+  setMachines(box.machines);
   // By project number, so a new session never moves the other projects around.
   const order = new Map(box.names.projects.map((p, i) => [p.key, i]));
   const at = (n) => order.get(keysOf(n).project) ?? order.size;
@@ -258,7 +259,7 @@ function treeRow(key, list, r, kids) {
   const here = one ? r.session === one.session_id : r.place === key || (shut && list.some((n) => n.session_id === r.session));
   const visit = () => { zoomTo = one ? null : key; location.hash === url ? draw(true) : go(url); };
   // Without a project to say it, a session shows where it was started.
-  const sub = one ? inside(UNSORTED, one) && (one.cwd || "").split("/").filter(Boolean).pop() : folder(key);
+  const sub = one ? [inside(UNSORTED, one) && (one.cwd || "").split("/").filter(Boolean).pop(), machineOf(one.session_id).key && where(one.session_id)].filter(Boolean).join(" · ") : folder(key);
   const row = h("div", { className: `side-row ${kind}${away ? " dim" : ""}${inFront().includes(key) ? " focused" : ""}`, "data-key": key, "data-tint": one ? one.color : colorOf(key) },
     !one && h("button", { className: "twist", "aria-expanded": String(!shut), title: shut ? "Show what is inside" : "Hide what is inside", "aria-label": `${shut ? "Open" : "Close"} ${text}`, onclick: () => fold(key) }, icon("chevron")),
     h("button", { className: "side-item", onclick: visit, "aria-current": here ? "page" : null },
@@ -402,7 +403,7 @@ function queue(r) {
     const s = statusOf(it.kind, it.level);
     return h("li", {}, h("a", { href: sessionUrl(it.event.session_id), "aria-current": it === now ? "true" : null },
       h("span", { className: "tile small " + s.tone, title: s.hint }, icon(s.icon)),
-      h("span", { className: "grow" }, h("small", { className: "dim" }, `${s.label} · ${ago(it.since)}`), h("strong", {}, it.kind === "failure" ? label(it) : headline(it)), it.kind === "approval" && about(it) && h("code", { className: "about" }, about(it)), h("small", { className: "dim" }, name(keysOf(it).project)))));
+      h("span", { className: "grow" }, h("small", { className: "dim" }, `${s.label} · ${ago(it.since)}`), h("strong", {}, it.kind === "failure" ? label(it) : headline(it)), it.kind === "approval" && about(it) && h("code", { className: "about" }, about(it)), h("small", { className: "dim" }, [name(keysOf(it).project), where(it.event.session_id)].filter(Boolean).join(" · ")))));
   };
   const scroll = el.querySelector("ol")?.scrollTop;
   const focused = [...el.querySelectorAll("a, button")].indexOf(document.activeElement);
@@ -435,7 +436,7 @@ function next(r) {
   el.replaceChildren(
     h("div", { className: "next " + st.tone },
       h("span", { className: "tile " + st.tone, title: st.hint }, icon(st.icon)),
-      h("a", { className: "grow", href: sessionUrl(top.event.session_id) }, h("div", { className: "small dim" }, `${st.label} · ${name(keysOf(top).project)} · ${ago(top.since)}`), h("strong", {}, headline(top)), what && h("code", {}, what)),
+      h("a", { className: "grow", href: sessionUrl(top.event.session_id) }, h("div", { className: "small dim" }, [st.label, name(keysOf(top).project), where(top.event.session_id), ago(top.since)].filter(Boolean).join(" · ")), h("strong", {}, headline(top)), what && h("code", {}, what)),
       h("button", { className: "primary", onclick: () => go(sessionUrl(top.event.session_id)) }, "Open", h("kbd", {}, "↵")),
       items.length > 1 && h("button", { className: "more", title: "Open the queue to see everything else waiting for you (q). Press n to skip to the next one", "aria-label": `${items.length - 1} more waiting. Open the queue`, onclick: () => openQueue(true) }, `+${items.length - 1}`)));
 }
@@ -502,7 +503,7 @@ function notify(head, body, tag, hash) {
 
 function receive(m) {
   if (m.type === "change") soon();
-  if (m.type === "critical" && box?.attention.notify_critical) notify("Critical approval needed", `${m.why || ""}: ${m.summary}`, "event-" + m.event_id, sessionUrl(m.session_id));
+  if (m.type === "critical" && box?.attention.notify_critical) notify("Critical approval needed" + elsewhere(m.session_id), `${m.why || ""}: ${m.summary}`, "event-" + m.event_id, sessionUrl(m.session_id));
   if (m.type === "break") {
     if (box?.attention.notify_breaks && !box.muted) notify("Good time to switch", `${m.waiting} waiting for you`, "break", "#/");
     soon();

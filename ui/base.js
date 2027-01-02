@@ -66,6 +66,8 @@ const PATHS = {
   move: "M12 3v18M3 12h18M9 6l3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3M18 9l3 3-3 3",
   refresh: "M19 12a7 7 0 1 1-2-5M19 4v4h-4",
   filter: "M4 6h16M7 12h10M10 18h4",
+  machine: "M4 5h16v11H4zM9 20h6M12 16v4",
+  away: "M4 5h16v11H4zM9 20h6M12 16v4M3 3l18 18",
 };
 // By harness. One color, because on the map color says what needs you. From Lobe Icons (MIT license); the marks belong to their owners.
 const LOGOS = {
@@ -149,6 +151,20 @@ export const agentMark = (n, full) => {
   return h("span", { className: "agent-mark", title: full ? "" : `Runs in ${agentName(n)}` }, logo && icon(n.harness, "logo-mark"), (full || !logo) && h("span", {}, agentName(n)));
 };
 export const sessionTip = (n, shown) => [n.goal && shown !== n.goal.trim() && n.goal, n.cwd && `Started in ${n.cwd}`].filter(Boolean).join("\n\n");
+
+// The machines with sessions here, this one first. What a session's id starts with says which one it is on.
+let machines = [];
+export const setMachines = (all) => { machines = all; };
+export const machineOf = (id) => machines.find((m) => m.key && id.startsWith(m.key)) || machines[0] || { key: "", name: "this machine", up: true };
+/** The machine's name, or nothing while there is only one. */
+export const where = (id) => machines.length > 1 && machineOf(id).name;
+/** " on <machine>" for a session that is not on this one. */
+export const elsewhere = (id) => { const m = machineOf(id); return m.key ? ` on ${m.name}` : ""; };
+export const lastSeen = (m) => (m.seen ? ` Last heard from ${since(m.seen)}.` : "");
+export const machineMark = (id) => {
+  const m = machineOf(id);
+  return where(id) && h("span", { className: "machine", title: m.up ? `Runs on ${m.name}` : `${m.name} is not connected, so this is how it was.${lastSeen(m)}` }, icon(m.up ? "machine" : "away"), h("span", {}, m.up ? m.name : `${m.name}, last known`));
+};
 export const kindOf = (key) => key.split(":")[0];
 export const keysOf = (n) => ({ session: "session:" + n.session_id, group: n.group ? "group:" + n.group : null, project: n.project ? "project:" + n.project : UNSORTED });
 export const inside = (key, n) => Object.values(keysOf(n)).includes(key);

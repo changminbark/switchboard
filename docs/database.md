@@ -1,6 +1,6 @@
 # The database
 
-Everything Switchboard keeps is in one SQLite file, `~/.switchboard/switchboard.db`, readable only by you. This describes version 14. The schema itself is in `src/store.rs`.
+Everything Switchboard keeps is in one SQLite file, `~/.switchboard/switchboard.db`, readable only by you. This describes version 15. The schema itself is in `src/store.rs`.
 
 There are two kinds of data: **what the agents did**, which is only ever added, and **what you decided** (names, groups, reviews, settings), which can change.
 
@@ -18,7 +18,7 @@ erDiagram
     sessions |o--o| archive : "is saved as"
 ```
 
-Times are Unix milliseconds. Yes/no values are 1 or 0. A session's id is the one its agent gave it.
+Times are Unix milliseconds. Yes/no values are 1 or 0. A session's id is the one its agent gave it, with a prefix if it is on [another machine](#several-machines).
 
 ## What the agents did
 
@@ -29,7 +29,6 @@ Times are Unix milliseconds. Yes/no values are 1 or 0. A session's id is the one
 | `texts` | One message the agent wrote | Arrives in pieces, which are joined as they come in |
 | `stated` | The reason the agent gave for one tool call | Copied from the agent's own transcript |
 | `rechecked` | The new risk of a waiting request, after you changed the rules | Kept apart because events never change |
-
 | `blobs` | One version of a file that an agent changed | Stored once per content, under its SHA-256. Known secret formats are removed first |
 | `blob_refs` | One event that needs a version | Deleted after 30 days. A version that nothing needs is deleted too |
 
@@ -46,6 +45,7 @@ The main columns of `events`:
 | `session_id`, `agent_id`, `turn_id`, `tool_call_id` | Where it belongs. `agent_id` is empty for the main agent |
 | `cwd`, `project` | The folder it ran in, and that folder's repository |
 | `raw_ref` | The `raw` row it came from |
+| `host_id`, `origin` | The machine it happened on, and its id there if it was copied from another one |
 | `ref_id` | The earlier event it answers. A request that nothing refers to is still waiting. A Codex call can have both a `tool_end` and a `tool_error`: the error was found later, and is the one that counts |
 
 ## What you decided
@@ -62,9 +62,20 @@ The main columns of `events`:
 | `trash` | One deletion | `key` says what was deleted, such as `group:2`. `auto` marks sessions moved for being inactive |
 | `settings` | One setting | Includes your rulesets, as JSON under `rules` |
 
+## Several machines
+
+| Table | One row is | Worth knowing |
+|---|---|---|
+| `machines` | A machine you added, now or earlier (`connect` is 0 after you remove it) | `copied` is how far its `feed` was copied, `seen` is when it was last heard from. A machine whose database was deleted or put back from a backup gets a new row, so that nothing is skipped |
+| `feed` | One row that another machine copies from here | `seq` only ever grows. Triggers add a row for each new event, text, stated reason, context size or changed risk, and replace it when that changes |
+
+What is copied from machine 1 gets the prefix `m1.`: its sessions and tool calls (`m1.4f3c…`), its folders (`m1./home/me/shop`) and `origin` (`m1.4711`). `origin` is unique, so an event cannot be copied twice. Each batch is saved in one transaction with `copied`, so after a lost connection the next one goes on from there.
+
+Raw payloads stay on their machine: `raw_ref` of a copied event leads to one empty row per machine. Versions of text files are copied when you first look at them. `settings.feed` is a random id that tells one database from another.
+
 ## How data leaves
 
-After 30 days in the Trash, a session's rows are deleted from every table except `archive`. SQLite overwrites deleted data with zeros (`secure_delete`), and its write-ahead log (`switchboard.db-wal`) is emptied every hour, so no old copy stays there. Backups and disk snapshots are outside Switchboard's control.
+After 30 days in the Trash, a session's rows are deleted from every table except `archive`. What another machine copied stays there until it is deleted there too. SQLite overwrites deleted data with zeros (`secure_delete`), and its write-ahead log (`switchboard.db-wal`) is emptied every hour, so no old copy stays there. Backups and disk snapshots are outside Switchboard's control.
 
 ## Looking inside
 

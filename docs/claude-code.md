@@ -1,6 +1,6 @@
 # Claude Code hooks: findings
 
-What Switchboard can rely on, tested against **Claude Code 2.1.358** on macOS (2026-12-29 for M0, 2027-01-01 for M4).
+What Switchboard can rely on, tested against **Claude Code 2.1.358** on macOS (2026-12-29 for M0, 2027-01-01 for M4) and Linux (2027-01-01, [below](#linux)).
 
 **Verdict: remote approval is viable.** No timeout, crash or disagreement we tested resulted in an allow, so Switchboard can answer requests.
 
@@ -110,6 +110,20 @@ Claude Code also holds its prompt back while there is unsent text in its input b
 
 **The pane:** hooks inherit `TMUX`, `TMUX_PANE`, `HERDR_PANE_ID` and `HERDR_SOCKET_PATH`, which is how a session's terminal is found.
 
+## Linux
+
+Tried on Ubuntu 24.04 (kernel 6.17, ext4) with Claude Code 2.1.358, Haiku 5.5, tmux 3.4 and herdr 0.9.5. Approving, denying, answering a question, the typing lock, typing and the terminal on the page work as on macOS, in both tmux and herdr.
+
+**File times.** To find what a shell command changed, Switchboard compares file times with the moment its `PreToolUse` hook arrived. Linux can stamp a file slightly before the real time, so a change made at once could look older than the call. Measured over 192 calls of real agents:
+
+| | Time |
+|---|---|
+| File time behind the clock | at most 1.9 ms |
+| First change after the hook, by a shell command | at least 9.2 ms |
+| First change after the hook, by `Edit` or `Write` | at least 3.7 ms. These do not depend on file times |
+
+Every change was recorded. Only a kernel with a 100 Hz clock, where file times can be 10 ms behind, could come close.
+
 ## Also useful
 
 - **Questions:** `AskUserQuestion` fires `PreToolUse` and `PermissionRequest` with the full question and options; `PostToolUse` has the answer. Classify it as a question, not an approval.
@@ -120,7 +134,7 @@ Claude Code also holds its prompt back while there is unsent text in its input b
 
 ## Not tested
 
-- Linux, or any other Claude Code version.
+- Any other Claude Code version, and Linux distributions other than Ubuntu.
 - The network prompt described above. It is from the docs.
 - Forms were tried with one simple form only.
 

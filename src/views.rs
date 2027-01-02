@@ -686,14 +686,13 @@ fn collapse(rows: Vec<Entry>) -> Vec<Entry> {
 pub fn event(store: &Store, id: i64) -> Result<Option<Value>> {
     let Some(e) = store.event(id)? else { return Ok(None) };
     let related = store.events("ref_id = ?1 OR id = ?2 OR (tool_call_id IS NOT NULL AND tool_call_id = ?3)", &[&e.id, &e.ref_id, &e.tool_call_id])?;
-    let raw = |id| -> Result<Value> { Ok(store.raw(id)?.and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default()) };
     let prompt = store
         .events("session_id = ?1 AND turn_id = ?2 AND kind = 'prompt'", &[&e.session_id, &e.turn_id])?
         .into_iter()
         .next()
         .map(|p| json!({"id": p.id, "text": p.detail_str("text")}));
     Ok(Some(json!({
-        "event": e, "intent": intent(store, &e)?, "prompt": prompt, "raw": raw(e.raw_ref)?,
+        "event": e, "intent": intent(store, &e)?, "prompt": prompt,
         "related": related.iter().filter(|r| r.id != e.id).collect::<Vec<_>>(),
     })))
 }

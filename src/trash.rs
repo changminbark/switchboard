@@ -166,6 +166,7 @@ fn erase(store: &Store, id: i64, key: &str) -> Result<()> {
         format!("DELETE FROM events WHERE session_id IN {THESE}"),
         // Some payloads, such as streamed text, have no event.
         format!("DELETE FROM raw WHERE json_extract(body, '$.session_id') IN {THESE} AND NOT EXISTS (SELECT 1 FROM events e WHERE e.raw_ref = raw.id)"),
+        "DELETE FROM feed WHERE ?1 AND kind IN ('event', 'risk') AND row NOT IN (SELECT id FROM events)".into(),
         "DELETE FROM sessions WHERE trash_id = ?".into(),
         "DELETE FROM trash WHERE id = ?".into(),
     ] {

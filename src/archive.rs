@@ -78,6 +78,17 @@ pub fn save(store: &Store, from: &Source, messages: &[Message], auto: bool, now:
     of_session(store, from.session)
 }
 
+/// Messages on their way from another machine, and back.
+pub fn to_send(messages: &[Message]) -> Value {
+    json!(messages)
+}
+pub fn received(sent: &Value) -> Vec<Message> {
+    const ROLES: [&str; 5] = ["user", "agent", "tool", "summary", "note"];
+    let text = |v: &Value| v.as_str().map(str::to_owned);
+    let one = |m: &Value| Some(Message { role: ROLES.into_iter().find(|r| m["role"] == **r)?, text: text(&m["text"])?, at: text(&m["at"]) });
+    sent.as_array().into_iter().flatten().filter_map(one).collect()
+}
+
 pub fn of_session(store: &Store, session: &str) -> Result<Option<i64>> {
     Ok(store.db.prepare_cached("SELECT id FROM archive WHERE session_id = ? AND NOT deleted")?.query_row([session], |r| r.get(0)).optional()?)
 }

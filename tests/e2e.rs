@@ -206,7 +206,7 @@ fn sessions_can_be_named_grouped_and_focused() {
     assert_eq!(post("descriptions", json!({"key": "project:1", "text": "Checkout"})).0, 200);
     assert_eq!(post("descriptions", json!({"key": "session:a", "text": "x"})).0, 404);
     let p = d.get("/api/v1/inbox")["names"]["projects"][0].clone();
-    assert_eq!((&p["description"], &p["folders"]), (&json!("Checkout"), &json!([{"path": "/", "sessions": 2, "joins": 1}])));
+    assert_eq!((&p["description"], &p["folders"]), (&json!("Checkout"), &json!([{"path": "/", "machine": "", "sessions": 2, "joins": 1}])));
     assert_eq!(node(0)["cwd"], "/");
     assert_eq!(d.get("/api/v1/inbox")["confirm_delete"], true, "on until turned off");
     assert_eq!(post("settings", json!({"confirm_delete": false})).0, 200);

@@ -247,11 +247,15 @@ So herdr says where the machines are, and Switchboard has its own link to each. 
 - **Events:** every daemon already keeps its own. The hub asks for those after the last one it has, so nothing is lost while the link is down, and there is no separate queue. It saves each batch together with how far it came, and no event can be saved twice.
 - **Terminals, and files for the Changes tab,** are fetched over the link only when I look at them.
 - **Answers and keys** go to the daemon where the agent runs. It applies the same checks as today, including the typing lock, so a slow network cannot approve anything.
-- **Link down:** its sessions show their last state as stale, and actions on them are disabled. The agents keep running and use their own prompts.
-- **Trust goes one way:** a machine can only report its own sessions and receive my answers, rules and reviews. It cannot see or control other machines.
+- **Link down:** its sessions stay, faded, with their last state, and cannot be answered. The agents keep running and use their own prompts.
+- **Disconnected or removed by me:** its sessions leave the map and the queue. Their copies are kept, so connecting again continues where it stopped.
+- **Trust goes one way:** a machine can only report its own sessions, and receive my answers, my rules and what I do to those sessions. It cannot see or control other machines. So only the hub shows the sessions of all machines.
 - **Ids:** on the hub, the sessions, calls and folders of a machine get a prefix, such as `m1.`. So a machine cannot change another's sessions, even if it lies about an id.
 - **Risk rules:** the hub's apply everywhere. My changes from its Rules page are sent to each connected machine and replace the ones made on that machine's own page. A `rules.toml` there still applies underneath. Without the link, a machine keeps the last rules it got. Scoring happens there, where the files are.
 - **Reviews** count on both sides, wherever I make them, also after the link was down. Dismissing a request is not passed on in either direction. From the hub, that would unlock the agent's terminal while its prompt may still be open.
+- **Archive and Trash:** saving a session to the Archive or removing it from there, deleting it and restoring it count on both sides too, also after the link was down. If the two sides differ, my latest action wins. Only what I do is passed on, not the automatic cleanup, which each machine does itself.
+- **No machine is the leader.** What an agent did comes only from the machine it runs on. If the hub's state won instead, a session I deleted on its own machine while the link was down would come back.
+- **Not passed on:** pinned or hidden sessions, and where things are on the map.
 - Projects and names are kept on the hub. A folder is then a machine and a path, so one project can span machines. The same repository on a second machine is another folder: its first session goes to Unsorted, and I drag it into the project once.
 - Chosen over two other ways: reading the other machine's database file over SSH (simple, but it polls, and could not carry answers later), and sending its hooks straight to the hub (events are lost while the link is down).
 
@@ -269,7 +273,7 @@ So herdr says where the machines are, and Switchboard has its own link to each. 
 **Order,** each step usable by itself:
 1. Done: Linux with real agents. File times there were up to 1.9 ms behind the clock, and the first change by a shell command came at least 9 ms after its hook, so none was missed (`docs/claude-code.md`)
 2. Done: the link, and sessions from all machines on one map and in one queue. Machines are added with `sb machine add`
-3. the Machines panel
+3. the Machines panel, disconnecting, and passing on what I archive, delete and restore
 4. answers and terminals over the link
 5. lines between agents
 

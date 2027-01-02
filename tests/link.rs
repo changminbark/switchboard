@@ -144,9 +144,11 @@ fn sessions_of_both_machines_are_on_one_map_and_in_one_queue() {
     assert_eq!(hub.get(&format!("/api/v1/events/{}/raw", i["event"]["id"]))["hook_event_name"], "PermissionRequest");
     drop(held);
 
-    // Removing it takes its sessions off the map and keeps what was copied. Adding it again goes on from there.
+    // Disconnecting it takes its sessions off the map and keeps what was copied. Adding it again goes on from there.
     let before = story(&hub, "m1.same");
-    assert!(w.machine(&["remove", "box"]).contains("Removed box") && w.machine(&["remove", "box"]).contains("no machine called box"));
+    assert!(w.machine(&["remove", "box"]).contains("Disconnected box") && w.machine(&["remove", "box"]).contains("no machine called box"));
+    let box_ = hub.get("/api/v1/inbox")["machines"][1].clone();
+    assert_eq!((&box_["ssh"], &box_["state"], &box_["listed"]), (&json!("box"), &json!("disconnected"), &json!(true)), "the panel offers to connect it again");
     hub.until("/api/v1/overview", |v| v.as_array().unwrap().len() == 2);
     say(&w.at("box"), "same", "Stop", json!({"last_assistant_message": "done"}));
     std::thread::sleep(Duration::from_millis(300));
@@ -467,9 +469,15 @@ fn a_machine_leaves_the_map_when_i_disconnect_or_hide_it() {
     there.until("/api/v1/sessions", |v| v.as_array().unwrap().iter().any(|s| s["session_id"] == "u"));
     order("add", "box");
     map(4); // and nothing was missed
+    order("pause", "box");
     order("remove", "box");
     map(1);
     assert!(w.machine(&["list"]).contains("No other machines") && hub.get("/api/v1/inbox")["machines"][1]["listed"] == false);
+    order("add", "typo"); // never answered, so there is nothing to offer once I give up on it
+    order("pause", "typo");
+    assert!(w.machine(&["list"]).contains("No other machines"));
+    order("add", "box"); // what was copied is still known
+    map(4);
     assert_eq!(hub.send("POST", "/api/v1/machines", json!({"do": "add", "name": "-oX"})).0, 400);
 }
 

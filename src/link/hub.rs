@@ -557,8 +557,8 @@ async fn obey(app: &Arc<App>, order: Value) -> Result<String> {
             list(app)
         }
         Order::Remove(ssh) => {
-            disconnect(app, &ssh, false)?;
-            Ok(format!("Removed {ssh}. Its sessions have left the map, but are kept: if you add it again, it goes on from there. Its agents keep running, with the risk rules it last got from here.\n"))
+            disconnect(app, &ssh, true)?;
+            Ok(format!("Disconnected {ssh}. Its sessions have left the map, but are kept: if you add it again, it goes on from there. Its agents keep running, with the risk rules it last got from here.\n"))
         }
         Order::List => list(app),
         _ => bail!("unknown command"),
@@ -604,7 +604,7 @@ fn add(app: &Arc<App>, ssh: &str) -> Result<()> {
     Ok(())
 }
 
-/// With `keep`, it stays in the panel.
+/// With `keep`, it can be connected again from the panel, if it ever answered. Without, it also leaves that list.
 fn disconnect(app: &App, ssh: &str, keep: bool) -> Result<()> {
     let was = app.links.all().remove(ssh);
     if let Some(l) = &was {
@@ -615,10 +615,10 @@ fn disconnect(app: &App, ssh: &str, keep: bool) -> Result<()> {
         if was.is_some_and(|l| l.state == State::Connected) {
             store.exec("UPDATE machines SET seen = ?2 WHERE ssh = ?1 AND connect", &[&ssh, &now()])?;
         }
-        if store.exec("UPDATE machines SET connect = 0, paused = ?2 WHERE ssh = ?1 AND (connect OR paused)", &[&ssh, &keep])? == 0 {
-            bail!("there is no machine called {ssh}. `sb machine list` shows them");
+        if store.exec("UPDATE machines SET connect = 0, paused = ?2 WHERE ssh = ?1 AND (connect OR paused AND NOT ?2)", &[&ssh, &keep])? == 0 {
+            bail!("no machine called {ssh} is connected. `sb machine list` shows them");
         }
-        store.exec("DELETE FROM machines WHERE ssh = ? AND host_id IS NULL AND NOT paused", &[&ssh])?;
+        store.exec("DELETE FROM machines WHERE ssh = ? AND host_id IS NULL", &[&ssh])?;
     }
     let _ = app.updates.send(json!({"type": "change", "session_id": null}));
     Ok(())

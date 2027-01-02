@@ -269,6 +269,7 @@ So herdr says where the machines are, and Switchboard has its own link to each. 
 - its multiplexers, such as herdr or tmux, and how many agents run there
 - expanded: its running sessions, each with its harness, status and project. Clicking one opens it
 - **Hide from map:** takes the machine's sessions off the map, out of the queue and out of Chaos mode until I show it again. It stays in the panel, faded. Its critical approvals still reach the queue
+- **Quick connect:** the machines I connected before, the latest first. One click connects one again, and the x takes it off the list
 
 **How answers stay safe over a slow or broken link:**
 - An answer is sent once, and never again by itself. If the link breaks before the reply, the page says so, and the request stays open if the answer did not arrive.

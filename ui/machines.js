@@ -1,5 +1,5 @@
 // The panel of machines on the right of the map: how each is connected, what runs on it, and what to do about a problem.
-import { agentMark, api, clock, count, h, icon, keysOf, label, name, sessionTip, sessionUrl, statusOf } from "./base.js";
+import { agentMark, api, clock, count, h, icon, keysOf, label, name, sessionTip, sessionUrl, since, statusOf } from "./base.js";
 
 const box = document.getElementById("machines-box");
 const panel = document.getElementById("machines");
@@ -24,7 +24,11 @@ const when = (ts) => (Date.now() - ts < 86_400_000 ? clock(ts) : new Date(ts).to
 const unfolded = new Set(JSON.parse(localStorage.getItem("machines-open") || "[]"));
 const opened = (ssh) => { unfolded.delete(ssh) || unfolded.add(ssh); localStorage.setItem("machines-open", JSON.stringify([...unfolded])); context.redraw(); };
 
+/** Disconnected since the panel was opened. They stay where they were, so that nothing moves under the cursor. */
+const stay = new Set();
+
 async function order(what, ssh) {
+  if (what === "pause") stay.add(ssh);
   try { await api("/machines", { do: what, name: ssh }); } catch (e) { context.toast(e.message); return false; }
   context.redraw();
   return true;
@@ -34,7 +38,14 @@ async function order(what, ssh) {
 const input = h("input", { placeholder: "SSH name, such as gpu-box", "aria-label": "SSH name of a machine to add", maxLength: 255, spellcheck: false, onkeydown: (e) => { if (e.key === "Escape") input.blur(); } });
 const form = h("form", { title: "The name or address that you use with ssh. Switchboard has to run there too", onsubmit: async (e) => { e.preventDefault(); const ssh = input.value.trim(); if (ssh && (await order("add", ssh))) input.value = ""; } }, input, h("button", {}, "Add"));
 const list = h("ol", {});
-panel.append(h("header", {}, h("h2", {}, "Machines")), list, form);
+const quick = h("section", { className: "quick", "aria-label": "Quick connect" });
+panel.append(h("header", {}, h("h2", {}, "Machines")), list, quick, form);
+
+/** A machine that was connected before. */
+const again = (m) => h("li", {},
+  h("button", { title: `Connect ${m.ssh} again`, onclick: (e) => e.detail < 2 && order("add", m.ssh) }, // a double click would also hit the next one
+    icon("machine"), h("strong", {}, m.name), h("small", { className: "dim" }, m.seen ? since(m.seen) : "")),
+  h("button", { className: "icon-btn", title: "Take it out of this list. What was copied from it is kept, in case you add it again", "aria-label": `Remove ${m.name}`, onclick: (e) => e.detail < 2 && order("remove", m.ssh) }, icon("x")));
 
 /** Where its agents run, such as "2 in herdr, 1 in tmux". */
 function runs(sessions) {
@@ -62,8 +73,7 @@ function machine(m, sessions) {
       h("span", { className: "tile small " + st.tone, title: m.about || state }, icon(st.tone === "done" ? "machine" : st.icon)),
       h("div", { className: "grow" }, h("strong", { title: m.ssh && m.ssh !== m.name ? m.ssh : "" }, m.name), h("small", { className: "dim" }, state), !off && h("small", { className: "dim" }, m.hidden ? "Hidden from the map. " : "", m.up ? runs(sessions) : sessions.length ? `${count(sessions.length, "agent")} when last heard from` : "")),
       !off && button(m.hidden ? "hide" : "eye", m.hidden ? "Show" : "Hide", m.hidden ? "Show it on the map again" : "Hide from map: its sessions leave the map, the queue and Chaos mode. Its critical approvals still reach the queue", m.hidden ? "show" : "hide"),
-      m.ssh && !off && button("power", "Disconnect", "Disconnect. Its sessions leave the map, and come back when you connect it again. Its agents keep running", "pause"),
-      off && button("x", "Remove", "Take it out of this list. What was copied from it is kept, in case you add it again", "remove"),
+      m.ssh && !off && (m.key ? button("power", "Disconnect", "Disconnect. Its sessions leave the map, and come back when you connect it again. Its agents keep running", "pause") : button("x", "Remove", "Stop trying, and take it out of this list", "remove")),
       off && button("power", "Connect", "Connect it again", "add")), // where Disconnect was
     m.fix && h("div", { className: "fix small" }, h("p", {}, code(`${m.about}. ${m.fix}.`)), m.state !== "refused" && h("button", { onclick: () => order("add", m.ssh) }, "Try again")),
     m.state === "offline" && m.why && h("p", { className: "fix small dim" }, `It is tried again by itself. Last time: ${m.why}.`),
@@ -78,7 +88,8 @@ const code = (text) => text.split("`").map((t, i) => (i % 2 ? h("code", {}, t) :
 export function draw(shown, isOpen, machines, fleet) {
   panel.hidden = !shown || !isOpen;
   box.hidden = !shown;
-  const mine = machines.filter((m) => m.listed);
+  const off = (m) => m.state === "disconnected";
+  const mine = machines.filter((m) => m.listed && !off(m));
   const up = mine.filter((m) => m.up).length;
   const bad = mine.filter(problem);
   const says = bad.length ? `. ${bad[0].name}: ${STATES[bad[0].state].label.toLowerCase()}` : "";
@@ -87,12 +98,17 @@ export function draw(shown, isOpen, machines, fleet) {
     icon("machine"), mine.length > 1 && h("b", { className: bad.length ? "ask" : "" }, bad.length ? "!" : up));
   box.replaceChildren(button);
   if (had) button.focus({ preventScroll: true });
+  if (panel.hidden) stay.clear();
   if (panel.hidden || !fleet) return;
-  const focused = [...list.querySelectorAll("a, button")].indexOf(document.activeElement);
+  const controls = () => [...panel.querySelectorAll("ol a, ol button, .quick button")];
+  const focused = controls().indexOf(document.activeElement);
   const scroll = list.scrollTop;
-  const listed = fleet.machines.filter((m) => m.listed);
+  const listed = fleet.machines.filter((m) => m.listed && (!off(m) || stay.has(m.ssh)));
+  const before = fleet.machines.filter((m) => m.listed && off(m) && !stay.has(m.ssh)).sort((a, b) => b.seen - a.seen);
   const on = (m) => fleet.sessions.filter((s) => (m.key ? s.session_id.startsWith(m.key) : m.ssh === "" && !fleet.machines.some((o) => o.key && s.session_id.startsWith(o.key))));
   list.replaceChildren(...listed.map((m) => machine(m, on(m))));
   list.scrollTop = scroll;
-  if (focused >= 0) list.querySelectorAll("a, button")[focused]?.focus({ preventScroll: true });
+  quick.hidden = !before.length;
+  quick.replaceChildren(h("h3", {}, "Quick connect"), h("ul", {}, before.map(again)));
+  if (focused >= 0) controls()[focused]?.focus({ preventScroll: true });
 }

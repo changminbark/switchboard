@@ -352,7 +352,17 @@ select.off { color: var(--dim); }
 #machines li a strong { font-weight: 560; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fix { margin: 0 4px 8px 24px; padding: 8px 10px; border-radius: 10px; background: var(--sunken); overflow-wrap: anywhere; display: grid; justify-items: start; gap: 8px; }
 p.fix { display: block; }
+.quick { flex: none; padding: 12px 10px 4px; border-top: 1px solid var(--line); }
+.quick[hidden] { display: none; }
+.quick h3 { margin: 0 0 4px 8px; font-size: 13px; color: var(--dim); }
+#machines .quick ul { padding: 0; max-height: 190px; overflow-y: auto; }
+.quick li { display: flex; align-items: center; gap: 4px; }
+.quick li > button:first-child { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; padding: 8px; border: 0; background: none; text-align: left; }
+.quick li > button:first-child:hover { background: var(--sunken); }
+.quick strong { flex: 1; font-weight: 560; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.quick .icon { flex: none; }
 #machines form { display: flex; gap: 8px; padding: 12px 16px 16px; border-top: 1px solid var(--line); }
+#machines .quick:not([hidden]) + form { border-top: 0; }
 #machines form input { flex: 1; padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); }
 .started { display: inline-flex; align-items: center; gap: 5px; max-width: 220px; }
 .started span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -74,7 +74,7 @@ enum Command {
 enum Machine {
     /// Connect a machine, or try again at once. Use the name that `ssh` knows it by. It needs sb too
     Add { name: String },
-    /// Disconnect a machine and take it off the list. What was copied from it is kept
+    /// Disconnect a machine. What was copied from it is kept, and the page offers to connect it again
     Remove { name: String },
     /// Say how each connection is, and what to do about a problem
     List,

@@ -66,7 +66,7 @@ The main columns of `events`:
 
 | Table | One row is | Worth knowing |
 |---|---|---|
-| `machines` | A machine you added, now or earlier (`connect` is 0 after you disconnect or remove it, and `paused` is 1 if it is still in the panel) | `copied` is how far its `feed` was copied, `seen` is when it was last heard from. A machine whose database was deleted or put back from a backup gets a new row, so that nothing is skipped |
+| `machines` | A machine you added, now or earlier (`connect` is 0 after you disconnect or remove it, and `paused` is 1 if the panel offers to connect it again) | `copied` is how far its `feed` was copied, `seen` is when it was last heard from. A machine whose database was deleted or put back from a backup gets a new row, so that nothing is skipped |
 | `feed` | One row that another machine copies from here | `seq` only ever grows. Triggers add a row for each new event, text, stated reason, context size, pane, changed risk, review, `choices` or `spawns`, and replace it when that changes |
 | `choices` | Your latest decision to delete or restore a session (`what` is `trash`), or to save it or take it out (`archive`) | The later `ts` wins between two machines. The automatic cleanup adds none |
 | `spawns` | An agent that another one started with `herdr agent start` | `label` and `target` are the machine's name in herdr and its SSH name, both empty for the same machine. `child` is the session that was found for it |

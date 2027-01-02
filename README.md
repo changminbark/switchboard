@@ -123,7 +123,7 @@ See the agents of your other machines on this page too. Each machine needs its o
     sb machine list              # how each connection is
     sb machine remove gpu-box    # disconnects. What was copied stays here, and your rules there
 
-Or use the button at the top right of the map. Its panel shows each machine's connection and running agents.
+Or use the button at the top right of the map. Its panel shows each machine's connection and running agents, and **Quick connect** lists the machines you connected before.
 
 ![The map with agents of two machines, and a line from an agent to the one it started on the other machine. On the right, the panel of machines](docs/images/machines.png)
 

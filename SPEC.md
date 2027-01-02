@@ -250,7 +250,7 @@ So herdr says where the machines are, and Switchboard has its own link to each. 
 - **Trust goes one way:** a machine can only report its own sessions and receive my answers, rules and reviews. It cannot see or control other machines.
 - **Ids:** on the hub, the sessions, calls and folders of a machine get a prefix, such as `m1.`. So a machine cannot change another's sessions, even if it lies about an id.
 - **Risk rules:** the hub's apply everywhere. My changes from its Rules page are sent to each connected machine and replace the ones made on that machine's own page. A `rules.toml` there still applies underneath. Without the link, a machine keeps the last rules it got. Scoring happens there, where the files are.
-- **Reviews:** work I mark reviewed on the hub is marked there too, also after the link was down. Dismissing a request is not passed on, because that would unlock the agent's terminal while its prompt may still be open. What I review there is not passed back.
+- **Reviews** count on both sides, wherever I make them, also after the link was down. Dismissing a request is not passed on in either direction. From the hub, that would unlock the agent's terminal while its prompt may still be open.
 - Projects and names are kept on the hub. A folder is then a machine and a path, so one project can span machines. The same repository on a second machine is another folder: its first session goes to Unsorted, and I drag it into the project once.
 - Chosen over two other ways: reading the other machine's database file over SSH (simple, but it polls, and could not carry answers later), and sending its hooks straight to the hub (events are lost while the link is down).
 

@@ -127,7 +127,7 @@ Its sessions join the map and the queue, and every card then shows its machine. 
 
 - **You cannot answer them here yet.** A request shows up in the queue, but you answer it in the agent's terminal on that machine.
 - **If the connection drops,** its cards say "last known", and its agents carry on. It reconnects by itself and catches up on everything it missed.
-- **Mark reviewed** here also marks it on that machine's own page, but not the other way round. Dismissing a request only takes it out of the queue here.
+- **Mark reviewed** counts on both machines, whichever page you press it on. Dismissing a request only takes it out of the queue on the page where you do it.
 - **Risk rules:** your changes on this page's Rules apply on every connected machine, and replace the ones made on its own page.
 - **The same repository on two machines** counts as two folders. Drag the first session from the new one into your project, and later ones follow.
 - **Files and raw payloads** stay on that machine until you open them, so you need the connection to see them the first time. Sessions there are saved to the Archive only when you press the button.

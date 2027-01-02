@@ -21,7 +21,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::sync::mpsc;
 
 /// Raised when an older `sb` on the other side could not follow any more.
-const PROTOCOL: u32 = 2;
+const PROTOCOL: u32 = 3;
 /// Each side says something at least this often, so that the other notices when the network is gone.
 const BEAT: Duration = Duration::from_secs(10);
 const SILENCE: Duration = Duration::from_secs(30);
@@ -67,7 +67,7 @@ enum Down {
     Beat,
 }
 
-/// Ids are the machine's own. It can give the id of an erased event to a new one, so the session must fit too.
+/// Ids are the machine's own. The session must fit the event, or nothing is marked.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Review {
     session: String,
@@ -96,9 +96,12 @@ enum Row {
     Event(Box<Event>),
     Text { session: String, message: String, agent: Option<String>, turn: Option<String>, ts: i64, body: String },
     Stated { call: String, body: String },
-    Session { session: String, used: Option<i64>, window: Option<i64> },
+    /// `reviewed` is when I last answered or prompted it from the machine's own page.
+    Session { session: String, used: Option<i64>, window: Option<i64>, reviewed: Option<i64> },
     /// The risk of a waiting request, after the rules changed.
     Risk { event: i64, risk: Risk },
+    /// Finished work that I marked reviewed on the machine's own page.
+    Reviewed { event: i64, ts: i64 },
 }
 
 /// What the ids and folders of a machine start with on the hub. So a machine cannot touch a session that is not its own,

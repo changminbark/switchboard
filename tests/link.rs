@@ -262,6 +262,54 @@ fn what_i_review_here_is_reviewed_there() {
 }
 
 #[test]
+fn what_i_review_there_is_reviewed_here() {
+    let w = World::new();
+    let (hub, there) = (w.hub(), w.there());
+    let finish = |session: &str| {
+        say(&w.at("box"), session, "UserPromptSubmit", json!({"prompt": "go"}));
+        say(&w.at("box"), session, "Stop", json!({"last_assistant_message": "done"}));
+    };
+    let clear = |session: &str, kind: &str| {
+        let inbox = there.until("/api/v1/inbox", |v| item(v, session).is_some_and(|i| i["kind"] == kind));
+        let id = item(&inbox, session).unwrap()["event"]["id"].as_i64().unwrap();
+        assert_eq!(there.send("POST", &format!("/api/v1/events/{id}/clear"), json!({})).0, 200);
+    };
+    for s in ["a", "b", "c"] {
+        finish(s);
+    }
+    clear("a", "finished"); // before they were ever connected
+    w.machine(&["add", "box"]);
+    let inbox = hub.until("/api/v1/inbox", |v| item(v, "m1.c").is_some() && item(v, "m1.a").is_none());
+    assert!(item(&inbox, "m1.b").is_some(), "only the one I reviewed");
+    let at = |d: &Daemon, s: &str| d.get(&format!("/api/v1/sessions/{s}/card"))["last_reviewed"].clone();
+    assert!(at(&there, "a").is_i64() && at(&hub, "m1.a") == at(&there, "a"));
+
+    clear("b", "finished");
+    hub.until("/api/v1/inbox", |v| item(v, "m1.b").is_none());
+    w.drop_link();
+    hub.until("/api/v1/inbox", |v| !up(v));
+    clear("c", "finished");
+    assert!(item(&hub.get("/api/v1/inbox"), "m1.c").is_some());
+    w.back();
+    hub.until("/api/v1/inbox", |v| up(v) && item(v, "m1.c").is_none());
+
+    // A request I dismissed there still waits, so it stays in the queue here.
+    let mut held = ask(&w.at("box"), "a", "c1", "make a");
+    hub.until("/api/v1/inbox", |v| item(v, "m1.a").is_some());
+    clear("a", "approval");
+    finish("b");
+    clear("b", "finished"); // arrives after the dismissal would have
+    hub.until("/api/v1/sessions/m1.b/card", |c| c["last_reviewed"] == at(&there, "b"));
+    assert!(item(&hub.get("/api/v1/inbox"), "m1.a").is_some_and(|i| i["kind"] == "approval") && held.waits());
+
+    // Answering from its page counts as reviewing, as it does here.
+    let id = there.get("/api/v1/inbox")["answerable"][0].as_i64().unwrap();
+    assert_eq!(there.send("POST", &format!("/api/v1/events/{id}/answer"), json!({"allow": true})).0, 200);
+    assert!(held.output().contains("allow"));
+    hub.until("/api/v1/sessions/m1.a/card", |c| c["last_reviewed"] == at(&there, "a"));
+}
+
+#[test]
 fn the_hubs_rules_apply_on_the_machine() {
     let w = World::new();
     let (hub, there) = (w.hub(), w.there());

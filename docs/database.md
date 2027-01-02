@@ -1,6 +1,6 @@
 # The database
 
-Everything Switchboard keeps is in one SQLite file, `~/.switchboard/switchboard.db`, readable only by you. This describes version 15. The schema itself is in `src/store.rs`.
+Everything Switchboard keeps is in one SQLite file, `~/.switchboard/switchboard.db`, readable only by you. This describes version 16. The schema itself is in `src/store.rs`.
 
 There are two kinds of data: **what the agents did**, which is only ever added, and **what you decided** (names, groups, reviews, settings), which can change.
 
@@ -56,18 +56,18 @@ The main columns of `events`:
 | `projects` | A project: name, description, color, place on the canvas | `kept` marks one that stays while it is empty. `path` is no longer used |
 | `folders` | A folder, and the project that new sessions in it join | One project per folder. A folder without a row has none |
 | `session_groups` | A group inside a project | |
-| `cleared` | An event you reviewed or dismissed | Your last review of a session is the newest row here for one of its `turn_end` events, or its `reviewed` if that is later. A review of another machine's session is added there too, a dismissed request is not |
+| `cleared` | An event you reviewed or dismissed | Your last review of a session is the newest row here for one of its `turn_end` events, or its `reviewed` if that is later. With [several machines](#several-machines), a review is added on both, a dismissed request only where you dismissed it |
 | `opens` | A time you opened a session, and when you next acted in it | Used by "Is it helping?" |
 | `archive` | A saved conversation or note | A separate copy, so it survives erasing the session. `body` is a JSON list of messages |
 | `trash` | One deletion | `key` says what was deleted, such as `group:2`. `auto` marks sessions moved for being inactive |
-| `settings` | One setting | Includes your rulesets, as JSON under `rules` |
+| `settings` | One setting | Includes your rulesets, as JSON under `rules`. `last_event` is the highest event id when something was last erased, so that no id is used twice |
 
 ## Several machines
 
 | Table | One row is | Worth knowing |
 |---|---|---|
 | `machines` | A machine you added, now or earlier (`connect` is 0 after you remove it) | `copied` is how far its `feed` was copied, `seen` is when it was last heard from. A machine whose database was deleted or put back from a backup gets a new row, so that nothing is skipped |
-| `feed` | One row that another machine copies from here | `seq` only ever grows. Triggers add a row for each new event, text, stated reason, context size or changed risk, and replace it when that changes |
+| `feed` | One row that another machine copies from here | `seq` only ever grows. Triggers add a row for each new event, text, stated reason, context size, changed risk or review, and replace it when that changes |
 
 What is copied from machine 1 gets the prefix `m1.`: its sessions and tool calls (`m1.4f3c…`), its folders (`m1./home/me/shop`) and `origin` (`m1.4711`). `origin` is unique, so an event cannot be copied twice. Each batch is saved in one transaction with `copied`, so after a lost connection the next one goes on from there.
 

@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Row, ToSql, params};
 use std::path::Path;
 
 /// Each entry upgrades the database by one version. Never edit one that has shipped; add another.
-const MIGRATIONS: [&str; 15] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15];
+const MIGRATIONS: [&str; 16] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16];
 
 const V1: &str = "
 CREATE TABLE raw (
@@ -194,6 +194,18 @@ ALTER TABLE events ADD COLUMN origin TEXT;
 CREATE UNIQUE INDEX events_origin ON events(origin) WHERE origin IS NOT NULL;
 ";
 
+/// What I reviewed here reaches the hub too: work I marked reviewed, and answers and prompts from the page.
+const V16: &str = "
+INSERT INTO feed (kind, row) SELECT 'review', event_id FROM cleared ORDER BY event_id;
+INSERT OR REPLACE INTO feed (kind, row) SELECT 'session', rowid FROM sessions WHERE reviewed IS NOT NULL;
+CREATE TRIGGER feed_review AFTER INSERT ON cleared BEGIN
+  DELETE FROM feed WHERE kind = 'review' AND row = NEW.event_id; INSERT INTO feed (kind, row) VALUES ('review', NEW.event_id); END;
+CREATE TRIGGER feed_session_new AFTER INSERT ON sessions WHEN NEW.reviewed IS NOT NULL BEGIN
+  DELETE FROM feed WHERE kind = 'session' AND row = NEW.rowid; INSERT INTO feed (kind, row) VALUES ('session', NEW.rowid); END;
+CREATE TRIGGER feed_session_reviewed AFTER UPDATE ON sessions WHEN NEW.reviewed IS NOT OLD.reviewed BEGIN
+  DELETE FROM feed WHERE kind = 'session' AND row = NEW.rowid; INSERT INTO feed (kind, row) VALUES ('session', NEW.rowid); END;
+";
+
 pub struct Store {
     pub db: Connection,
     pub host_id: String,
@@ -251,12 +263,15 @@ impl Store {
         Ok(self.db.query_row("SELECT body FROM raw WHERE id = ?", [id], |r| r.get(0)).optional()?)
     }
 
+    /// Its id is never one that was used before, as the hub knows the event by it. Without this, SQLite would give the
+    /// ids of the newest events out again once those are erased (`last_event`).
     pub fn add_event(&self, d: &Draft, x: &Extra) -> Result<i64> {
         self.db
             .prepare_cached(
-                "INSERT INTO events (host_id, harness, session_id, agent_id, parent_agent_id, turn_id, tool_call_id, ts, kind, actor,
+                "INSERT INTO events (id, host_id, harness, session_id, agent_id, parent_agent_id, turn_id, tool_call_id, ts, kind, actor,
                  category, summary, risk_level, risk_rules, detail, cwd, project, raw_ref, ref_id)
-                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                 VALUES (1 + MAX(IFNULL((SELECT MAX(id) FROM events), 0), IFNULL((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'last_event'), 0)),
+                 ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             )?
             .execute(params![
                 self.host_id, x.harness, d.session_id, d.agent_id, x.parent_agent_id, d.turn_id, d.tool_call_id, x.ts,
@@ -422,5 +437,23 @@ mod tests {
         assert_eq!((owner("/one"), owner("/two")), (1, 1), "nothing that started in /two is left in its project, so the newest one decides");
         let name: String = s.db.query_row("SELECT name FROM sessions WHERE session_id = 'b'", [], |r| r.get(0)).unwrap();
         assert_eq!(name, "Mine");
+    }
+
+    #[test]
+    fn reviews_from_before_the_upgrade_reach_the_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(&MIGRATIONS[..15].concat()).unwrap();
+        db.execute_batch("PRAGMA user_version = 15;
+            INSERT INTO sessions (session_id, context_used, reviewed) VALUES ('a', 5, NULL), ('b', 5, 7), ('c', NULL, 7);
+            INSERT INTO cleared VALUES (4, 9);").unwrap();
+        let last = |db: &Connection| db.query_row("SELECT MAX(seq) FROM feed", [], |r| r.get::<_, i64>(0)).unwrap();
+        let before = last(&db);
+        drop(db);
+        let s = Store::open(&path, "h".into()).unwrap();
+        let mut q = s.db.prepare("SELECT kind || row FROM feed WHERE seq > ? ORDER BY seq").unwrap();
+        let new: Vec<String> = q.query_map([before], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(new, ["review4", "session2", "session3"], "after everything the hub already has");
     }
 }

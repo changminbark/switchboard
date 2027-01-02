@@ -157,6 +157,12 @@ pub fn purge(store: &Store, now: i64) -> Result<usize> {
 fn erase(store: &Store, id: i64, key: &str) -> Result<()> {
     const THESE: &str = "(SELECT session_id FROM sessions WHERE trash_id = ?)";
     let events = format!("(SELECT id FROM events WHERE session_id IN {THESE})");
+    // No later event may get the id of one that is erased here.
+    store.exec(
+        "INSERT INTO settings SELECT 'last_event', MAX(id) FROM events HAVING MAX(id) IS NOT NULL
+         ON CONFLICT(key) DO UPDATE SET value = MAX(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER))",
+        &[],
+    )?;
     for sql in [
         format!("DELETE FROM stated WHERE tool_call_id IN (SELECT tool_call_id FROM events WHERE session_id IN {THESE})"),
         format!("DELETE FROM cleared WHERE event_id IN {events}"),
@@ -166,7 +172,7 @@ fn erase(store: &Store, id: i64, key: &str) -> Result<()> {
         format!("DELETE FROM events WHERE session_id IN {THESE}"),
         // Some payloads, such as streamed text, have no event.
         format!("DELETE FROM raw WHERE json_extract(body, '$.session_id') IN {THESE} AND NOT EXISTS (SELECT 1 FROM events e WHERE e.raw_ref = raw.id)"),
-        "DELETE FROM feed WHERE ?1 AND kind IN ('event', 'risk') AND row NOT IN (SELECT id FROM events)".into(),
+        "DELETE FROM feed WHERE ?1 AND kind IN ('event', 'risk', 'review') AND row NOT IN (SELECT id FROM events)".into(),
         "DELETE FROM sessions WHERE trash_id = ?".into(),
         "DELETE FROM trash WHERE id = ?".into(),
     ] {

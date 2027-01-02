@@ -127,9 +127,18 @@ impl Copy<'_> {
             Row::Stated { call, body } => {
                 store.exec("INSERT INTO stated VALUES (?1, ?2) ON CONFLICT(tool_call_id) DO UPDATE SET body = ?2", &[&self.own(&call), &redact::text(&body)])?;
             }
-            Row::Session { session, used, window } => {
+            Row::Session { session, used, window, reviewed } => {
                 store.set_session(&self.own(&session), "context_used", used)?;
                 store.set_session(&self.own(&session), "context_window", window)?;
+                if let Some(ts) = reviewed {
+                    store.set_session(&self.own(&session), "reviewed", ts.min(self.now))?;
+                }
+            }
+            Row::Reviewed { event, ts } => {
+                let e = local(store, &self.own(&event.to_string()))?.map(|id| store.event(id)).transpose()?.flatten();
+                if let Some(e) = e.filter(|e| e.kind == Kind::TurnEnd) {
+                    store.exec("INSERT OR IGNORE INTO cleared VALUES (?, ?)", &[&e.id, &ts.min(self.now).max(e.ts)])?;
+                }
             }
             Row::Risk { event, risk } => {
                 let Some(e) = local(store, &self.own(&event.to_string()))?.map(|id| store.event(id)).transpose()?.flatten() else { return Ok(None) };
@@ -211,10 +220,13 @@ mod tests {
             json!({"stated": {"call": "call-a", "body": "harmless"}}),
             json!({"text": {"session": "a", "message": "m", "agent": null, "turn": "p", "ts": 1, "body": "harmless"}}),
             json!({"risk": {"event": 4, "risk": {"level": "quiet", "rules": []}}}),
+            json!({"reviewed": {"event": 4, "ts": 3000}}),
+            json!({"reviewed": {"event": 2, "ts": 3000}}),
         ], 9, 5000).unwrap();
         assert!(got.is_empty());
         assert_eq!(format!("{:?}", s.session("a").unwrap()), before);
         assert_eq!(s.open_requests(Some("a")).unwrap().len(), 1, "its own request is still open");
+        assert_eq!(s.db.query_row("SELECT COUNT(*) FROM cleared", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         assert_eq!(views::intent(&s, &s.open_requests(None).unwrap()[0]).unwrap(), None);
         let copied = s.session("m1.a").unwrap();
         assert_eq!((copied.len(), copied[0].host_id.as_str(), copied[1].ref_id), (2, "host-b", None));

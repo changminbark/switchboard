@@ -125,14 +125,19 @@ fn row(store: &Store, kind: &str, id: i64) -> Result<Option<Row>> {
     Ok(match kind {
         "event" => own(store, id)?.map(|e| Row::Event(Box::new(e))),
         "risk" => own(store, id)?.map(|e| Row::Risk { event: id, risk: e.risk }),
+        // A dismissed request still waits, so it stays in the hub's queue.
+        "review" => match own(store, id)?.filter(|e| e.kind == Kind::TurnEnd) {
+            Some(_) => store.db.prepare_cached("SELECT ts FROM cleared WHERE event_id = ?")?.query_row([id], |r| Ok(Row::Reviewed { event: id, ts: r.get(0)? })).optional()?,
+            None => None,
+        },
         "text" => store.db.prepare_cached("SELECT session_id, message_id, agent_id, turn_id, ts, body FROM texts WHERE rowid = ?")?
             .query_row([id], |r| Ok((r.get::<_, String>(0)?, Row::Text { session: r.get(0)?, message: r.get(1)?, agent: r.get(2)?, turn: r.get(3)?, ts: r.get(4)?, body: r.get(5)? })))
             .optional()?.filter(|(s, _)| here(s)).map(|x| x.1),
         "stated" => store.db.prepare_cached("SELECT tool_call_id, body FROM stated WHERE rowid = ?")?
             .query_row([id], |r| Ok((r.get::<_, String>(0)?, Row::Stated { call: r.get(0)?, body: r.get(1)? })))
             .optional()?.filter(|(s, _)| here(s)).map(|x| x.1),
-        "session" => store.db.prepare_cached("SELECT session_id, context_used, context_window FROM sessions WHERE rowid = ?")?
-            .query_row([id], |r| Ok((r.get::<_, String>(0)?, Row::Session { session: r.get(0)?, used: r.get(1)?, window: r.get(2)? })))
+        "session" => store.db.prepare_cached("SELECT session_id, context_used, context_window, reviewed FROM sessions WHERE rowid = ?")?
+            .query_row([id], |r| Ok((r.get::<_, String>(0)?, Row::Session { session: r.get(0)?, used: r.get(1)?, window: r.get(2)?, reviewed: r.get(3)? })))
             .optional()?.filter(|(s, _)| here(s)).map(|x| x.1),
         _ => None,
     })
@@ -195,6 +200,7 @@ fn find(app: &App, what: Ask) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::link::copy;
     use crate::views::tests::waiting;
 
     #[test]
@@ -204,14 +210,30 @@ mod tests {
         let (all, upto) = rows(&s, 0).unwrap();
         assert_eq!((all.len(), hello(&s).unwrap().last), (4, upto), "one per event");
         assert_eq!(rows(&s, upto).unwrap(), (vec![], upto));
-        // The newest events are erased, and SQLite gives their ids to the next ones.
+        // The newest events are erased.
         let id = crate::trash::put(&s, "session:a", 0).unwrap();
         crate::trash::purge(&s, crate::trash::KEEP).unwrap();
         assert!(s.events("1", &[]).unwrap().is_empty() && id > 0);
         assert_eq!(hello(&s).unwrap().last, upto);
         waiting(&mut s, "b", "/one", "make", 2000);
-        assert_eq!(s.session("b").unwrap()[0].id, 1, "the same id as before");
-        assert_eq!(rows(&s, upto).unwrap().0.len(), 4, "but they are still seen as new");
+        assert_eq!(s.session("b").unwrap()[0].id, 5, "no id is used again either");
+        assert_eq!(rows(&s, upto).unwrap().0.len(), 4);
+    }
+
+    #[test]
+    fn an_event_after_an_erased_one_is_not_taken_for_it() {
+        let (mut s, hub) = (Store::memory(), Store::memory());
+        hub.exec("INSERT INTO machines (ssh) VALUES ('box')", &[]).unwrap();
+        let m = copy::identify(&hub, "box", "host-b", "feed-1", 100).unwrap().unwrap();
+        waiting(&mut s, "a", "/one", "make", 1000);
+        let (some, upto) = rows(&s, 0).unwrap();
+        copy::rows(&hub, &m, some, upto, 9000).unwrap();
+        crate::trash::put(&s, "session:a", 0).unwrap();
+        crate::trash::purge(&s, crate::trash::KEEP).unwrap();
+        waiting(&mut s, "b", "/one", "make", 2000);
+        let (some, upto) = rows(&s, upto).unwrap();
+        copy::rows(&hub, &m, some, upto, 9000).unwrap();
+        assert_eq!(hub.session("m1.b").unwrap().len(), 4);
     }
 
     #[test]
@@ -224,7 +246,7 @@ mod tests {
         let end = s.session("b").unwrap()[0].id;
         let review = |session: &str, event, ts| vec![Review { session: session.into(), event, ts }];
         assert!(take_reviews(&s, review("a", request, 6000), 7000).unwrap().is_empty(), "a request is not work to review");
-        assert!(take_reviews(&s, review("a", end, 6000), 7000).unwrap().is_empty(), "its id now belongs to another session");
+        assert!(take_reviews(&s, review("a", end, 6000), 7000).unwrap().is_empty(), "it belongs to another session");
         assert!(take_reviews(&s, review("b", 999, 6000), 7000).unwrap().is_empty(), "erased here");
         assert_eq!(s.db.query_row("SELECT COUNT(*) FROM cleared", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         assert_eq!(take_reviews(&s, review("b", end, 9000), 7000).unwrap(), ["b"]);
@@ -253,6 +275,6 @@ mod tests {
         }
         s.set_session("a", "context_used", 5).unwrap();
         s.set_session("a", "note", "mine").unwrap();
-        assert_eq!(new(&s), [json!({"session": {"session": "a", "used": 5, "window": null}})], "what I added stays here");
+        assert_eq!(new(&s), [json!({"session": {"session": "a", "used": 5, "window": null, "reviewed": null}})], "what I added stays here");
     }
 }

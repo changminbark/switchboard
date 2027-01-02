@@ -9,8 +9,11 @@ pub mod copy;
 pub mod hub;
 pub mod serve;
 
+use crate::adapter::Answer;
+use crate::choices::Choice;
 use crate::event::{Event, Risk};
 use crate::paths::Paths;
+use crate::spawns::Spawn;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,10 +24,14 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::sync::mpsc;
 
 /// Raised when an older `sb` on the other side could not follow any more.
-const PROTOCOL: u32 = 3;
+const PROTOCOL: u32 = 4;
 /// Each side says something at least this often, so that the other notices when the network is gone.
 const BEAT: Duration = Duration::from_secs(10);
 const SILENCE: Duration = Duration::from_secs(30);
+/// An answer that took longer than this to arrive is not used. By then I was told that it failed, or soon will be.
+const LATE: i64 = 10_000;
+/// How many messages of one terminal may be on their way at once. So one that nobody reads does not fill the link.
+const WINDOW: usize = 32;
 /// Longer than any message: the largest holds one version of a file.
 const MAX_LINE: u64 = 64 << 20;
 /// What `sb link` exits with if the daemon is not running.
@@ -38,7 +45,11 @@ enum Up {
     /// New rows, and the number in the feed that the hub has reached with them.
     Rows { rows: Vec<Value>, upto: i64 },
     Reply { id: u64, value: Option<Value>, error: Option<String> },
-    Beat,
+    /// Every request that I can answer from the hub right now.
+    Answerable(Vec<i64>),
+    Terminal { id: u64, what: FromTerminal },
+    /// What time it is there.
+    Beat(i64),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -53,7 +64,8 @@ struct Hello {
     now: i64,
 }
 
-/// What the hub sends. There is nothing in it that answers a request, so a link cannot approve anything.
+/// What the hub sends. Only `Ask::Answer` can approve something, and it goes through the same checks as on the machine's
+/// own page. Nothing is ever sent twice or kept for later, except for what does no harm twice.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Down {
@@ -63,7 +75,10 @@ enum Down {
     Rules(Value),
     /// The last finished work that I marked reviewed in each session. Sent again each time, as it does no harm twice.
     Reviewed(Vec<Review>),
+    /// What I last did with each session in the Trash and the Archive. Sent again each time too.
+    Choices(Vec<Choice>),
     Ask { id: u64, what: Ask },
+    Terminal { id: u64, what: ToTerminal },
     Beat,
 }
 
@@ -87,6 +102,31 @@ pub enum Ask {
     Files(String),
     /// For the Archive.
     Conversation(String),
+    /// My answer to a request. `at` is the machine's own time when I gave it.
+    Answer { event: i64, at: i64, answer: Answer },
+}
+
+/// For one terminal on the page. The hub chooses its number.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ToTerminal {
+    Open { session: String, cols: u16, rows: u16 },
+    /// In base64.
+    Keys(String),
+    /// What else the page says, as it is.
+    Text(String),
+    /// One message has reached the page, so another may be sent.
+    Seen,
+    Close,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FromTerminal {
+    /// In base64.
+    Screen(String),
+    Text(String),
+    Closed,
 }
 
 /// One row to copy. Ids are the machine's own.
@@ -96,12 +136,16 @@ enum Row {
     Event(Box<Event>),
     Text { session: String, message: String, agent: Option<String>, turn: Option<String>, ts: i64, body: String },
     Stated { call: String, body: String },
-    /// `reviewed` is when I last answered or prompted it from the machine's own page.
-    Session { session: String, used: Option<i64>, window: Option<i64>, reviewed: Option<i64> },
+    /// `reviewed` is when I last answered or prompted it from the machine's own page. `pane` is where it runs.
+    Session { session: String, used: Option<i64>, window: Option<i64>, reviewed: Option<i64>, pane: Option<Value> },
     /// The risk of a waiting request, after the rules changed.
     Risk { event: i64, risk: Risk },
     /// Finished work that I marked reviewed on the machine's own page.
     Reviewed { event: i64, ts: i64 },
+    /// What I did with a session on the machine's own page.
+    Choice(Choice),
+    /// An agent that one of its agents started.
+    Spawn(Spawn),
 }
 
 /// What the ids and folders of a machine start with on the hub. So a machine cannot touch a session that is not its own,

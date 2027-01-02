@@ -4,8 +4,10 @@ use crate::event::Level;
 use crate::layout::{self, Key};
 use crate::risk::{Changes, Own, Rulesets, SetChange};
 use crate::requests::{self, Refused};
+use crate::store::Store;
 use crate::link::hub::{self, Unanswered};
 use crate::link::{self, Ask};
+use crate::choices::{self, What};
 use crate::{adapter, archive, attention, changes, terminal, trash, views};
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Path, Query, Request, State};
@@ -58,6 +60,7 @@ fn found(v: Option<impl serde::Serialize>) -> Reply {
 pub fn router(app: Arc<App>) -> Router {
     let api = Router::new()
         .route("/inbox", get(inbox))
+        .route("/machines", get(async |State(a): Ctx| found(Some(hub::panel(&a)?))).post(machine))
         .route("/overview", get(overview))
         .route("/sessions", get(async |State(a): Ctx| found(Some(views::sessions(&a.store(), None)?))))
         .route("/sessions/{id}/card", get(card))
@@ -112,6 +115,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/line.js", get(|| async { file(JS, ui!("line.js")) }))
         .route("/terminal.js", get(|| async { file(JS, ui!("terminal.js")) }))
         .route("/requests.js", get(|| async { file(JS, ui!("requests.js")) }))
+        .route("/machines.js", get(|| async { file(JS, ui!("machines.js")) }))
         .route("/chaos.js", get(|| async { file(JS, ui!("chaos.js")) }))
         .route("/vendor/xterm.js", get(|| async { file(JS, ui!("vendor/xterm.js")) }))
         .route("/vendor/xterm-webgl.js", get(|| async { file(JS, ui!("vendor/xterm-webgl.js")) }))
@@ -157,7 +161,7 @@ struct Overview {
 async fn overview(State(a): Ctx, Query(o): Query<Overview>) -> Reply {
     let mut nodes = serde_json::to_value(views::overview(&a.store(), now(), o.all, o.open.as_deref())?)?;
     for n in nodes.as_array_mut().into_iter().flatten() {
-        n["terminal"] = json!(a.pane(n["session_id"].as_str().unwrap_or_default())?.is_some());
+        n["terminal"] = json!(a.has_terminal(n["session_id"].as_str().unwrap_or_default())?);
     }
     Ok(Json(nodes))
 }
@@ -167,7 +171,7 @@ async fn inbox(State(a): Ctx) -> Reply {
     let mut v = serde_json::to_value(views::inbox(&store, now)?)?;
     v["attention"] = serde_json::to_value(attention::load(&store, now)?)?;
     v["names"] = layout::names(&store)?;
-    v["answerable"] = json!(a.requests.answerable());
+    v["answerable"] = json!(answerable(&a, &store)?);
     v["machines"] = json!(hub::shown(&a, &store)?);
     for flag in ["archive_all", "focus_hides", "auto_projects"] {
         v[flag] = json!(store.setting(flag)?.as_deref() == Some("1"));
@@ -181,6 +185,25 @@ async fn timeline(State(a): Ctx, Path(id): Path<String>, Query(f): Query<views::
     found(Some(views::timeline(&a.store(), &id, &f)?))
 }
 
+/// Every request that I can answer from here, on any machine.
+fn answerable(a: &App, store: &Store) -> anyhow::Result<Vec<i64>> {
+    let mut all = a.requests.answerable();
+    all.extend(a.links.answerable(store)?);
+    Ok(all)
+}
+
+/// Adds, disconnects, hides or removes a machine.
+async fn machine(State(a): Ctx, Json(order): Json<Value>) -> Reply {
+    hub::change(&a, order).map_err(|e| Fail(StatusCode::BAD_REQUEST, format!("Could not do that: {e:#}.")))?;
+    Ok(Json(json!({"ok": true})))
+}
+
+/// The same as `changed`, for what counts on every machine.
+fn decided(a: &App) -> Reply {
+    a.links.decided();
+    changed(a, None)
+}
+
 fn changed(a: &App, session: Option<&str>) -> Reply {
     let _ = a.updates.send(json!({"type": "change", "session_id": session}));
     Ok(Json(json!({"ok": true})))
@@ -191,11 +214,12 @@ async fn card(State(a): Ctx, Path(id): Path<String>) -> Reply {
         let store = a.store();
         let Some(card) = views::card(&store, &id, now())? else { return anyhow::Ok(None) };
         let found = changes::load(&store, &id, card.last_reviewed.unwrap_or(0), None)?;
+        let answerable = answerable(&a, &store)?;
         drop(store); // comparing versions can take a moment
         let mut v = serde_json::to_value(card)?;
         v["changed"] = changes::brief(found);
-        v["answerable"] = json!(a.requests.answerable());
-        v["terminal"] = json!(a.pane(&id)?.is_some());
+        v["answerable"] = json!(answerable);
+        v["terminal"] = json!(a.has_terminal(&id)?);
         Ok(Some(v))
     });
     found(card.await??)
@@ -324,7 +348,8 @@ async fn clear(State(a): Ctx, Path(id): Path<i64>) -> Reply {
 /// Passes my answer to the hook that waits for it.
 async fn answer(State(a): Ctx, Path(id): Path<i64>, Json(given): Json<adapter::Answer>) -> Reply {
     match requests::answer(&a, id, given, now()).await? {
-        Ok(_) => Ok(Json(json!({"ok": true}))),
+        Ok(()) => Ok(Json(json!({"ok": true}))),
+        Err(Refused::Away(why)) => Err(Fail(StatusCode::CONFLICT, why)),
         Err(Refused::Over) => Err(Fail(StatusCode::CONFLICT, "Your answer was not used: this was already answered, or the agent stopped waiting.".into())),
         Err(Refused::Confirm) => Err(Fail(StatusCode::PRECONDITION_REQUIRED, "This is critical. Confirm it to allow it.".into())),
         Err(Refused::Wrong(why)) => Err(Fail(StatusCode::BAD_REQUEST, format!("Could not answer: {why}."))),
@@ -338,7 +363,14 @@ struct Screen {
 }
 
 async fn live(State(a): Ctx, Path(id): Path<String>, Query(s): Query<Screen>, ws: WebSocketUpgrade) -> Response {
-    ws.protocols(["switchboard"]).on_upgrade(move |page| terminal::serve(a, id, s.cols, s.rows, page))
+    let ws = ws.protocols(["switchboard"]);
+    match link::split(&id) {
+        (Some(machine), there) => {
+            let there = there.to_owned();
+            ws.on_upgrade(move |page| hub::terminal(a, machine, there, s.cols, s.rows, page))
+        }
+        _ => ws.on_upgrade(move |page| terminal::serve(a, id, s.cols, s.rows, page)),
+    }
 }
 
 #[derive(Deserialize)]
@@ -416,6 +448,10 @@ fn changed_if(a: &App, ok: bool) -> Reply {
     if ok { changed(a, None) } else { Err(Fail(StatusCode::NOT_FOUND, "not found".into())) }
 }
 
+fn decided_if(a: &App, ok: bool) -> Reply {
+    if ok { decided(a) } else { changed_if(a, false) }
+}
+
 fn key(s: &str) -> Result<Key, Fail> {
     Key::parse(s).ok_or_else(|| Fail(StatusCode::BAD_REQUEST, format!("not a project, group or session: {s}")))
 }
@@ -457,31 +493,24 @@ struct Delete {
 async fn trash_put(State(a): Ctx, Json(d): Json<Delete>) -> Reply {
     key(&d.key)?;
     let id = trash::put(&a.store(), &d.key, now()).map_err(|e| Fail(StatusCode::CONFLICT, format!("Could not delete it: {e}.")))?;
-    let _ = changed(&a, None);
+    let _ = decided(&a);
     Ok(Json(json!({"id": id})))
 }
 
 async fn trash_restore(State(a): Ctx, Path(id): Path<i64>) -> Reply {
     let ok = trash::restore(&a.store(), id, now())?;
-    changed_if(&a, ok)
+    decided_if(&a, ok)
 }
 
 /// Takes one session out of the trash, whatever it was deleted with.
 async fn session_restore(State(a): Ctx, Path(id): Path<String>) -> Reply {
-    let ok = {
-        let store = a.store();
-        let was = trash::take_out(&store, &id, now())?;
-        if was {
-            trash::show_until(&store, &id, now() + 86_400_000)?;
-        }
-        was
-    };
-    changed_if(&a, ok)
+    let ok = trash::restore_one(&a.store(), &id, now())?;
+    decided_if(&a, ok)
 }
 
 async fn unarchive(State(a): Ctx, Path(id): Path<String>) -> Reply {
     let ok = archive::remove(&a.store(), &id, now())?;
-    changed_if(&a, ok)
+    decided_if(&a, ok)
 }
 
 #[derive(Deserialize)]
@@ -662,7 +691,7 @@ enum NewEntry {
 async fn archive_add(State(a): Ctx, Json(n): Json<NewEntry>) -> Reply {
     let id = match n {
         NewEntry::Session { session_id } => {
-            let app = a.clone();
+            let (app, session) = (a.clone(), session_id.clone());
             let sent = match link::split(&session_id) {
                 (Some(machine), there) => Some(ask(&a, machine, Ask::Conversation(there.into())).await?),
                 _ => None,
@@ -671,9 +700,12 @@ async fn archive_add(State(a): Ctx, Json(n): Json<NewEntry>) -> Reply {
                 Some(sent) => app.save(&session_id, Conversation { transcript: None, messages: archive::received(&sent) }, false),
                 None => app.archive(&session_id, false),
             });
-            saving.await??.ok_or_else(|| {
+            let id = saving.await??.ok_or_else(|| {
                 Fail(StatusCode::CONFLICT, "Could not save: the agent has no transcript for this conversation yet, or has already deleted it.".into())
-            })?
+            })?;
+            choices::choose(&a.store(), &session, What::Archive, true, now())?;
+            a.links.decided();
+            id
         }
         NewEntry::Note { text, .. } if text.trim().is_empty() => return Err(Fail(StatusCode::BAD_REQUEST, "Nothing to save: the text is empty.".into())),
         NewEntry::Note { title, text } => archive::add_note(&a.store(), &title, &text, now())?,
@@ -693,8 +725,8 @@ async fn archive_rename(State(a): Ctx, Path(id): Path<i64>, Json(t): Json<Title>
 }
 
 async fn archive_delete(State(a): Ctx, Path(id): Path<i64>) -> Reply {
-    let ok = archive::delete(&a.store(), id)?;
-    changed_if(&a, ok)
+    let ok = archive::delete(&a.store(), id, now())?;
+    decided_if(&a, ok)
 }
 
 async fn stream(State(a): Ctx) -> impl IntoResponse {

@@ -109,7 +109,7 @@ Press `+` beside **Projects** in the sidebar to make an empty project, which sta
 
 **Deleting:** hover over a project, group or session on the map and press the trash button, or use the one in its panel. It leaves the map but keeps running: deleting does not touch the agent's own session. It comes back by itself if you prompt it again, and critical approvals always show. The Trash and the Archive are separate, so a saved copy survives deleting.
 
-Keys: `Enter` open, `n` next item, `q` queue, `d` dismiss or mark reviewed, `t` timeline, `Esc` back, `0` fit the map, `e` edit the map, `s` collapse the sidebar to its icons. Click empty space on the map to close the open panels. Drag or scroll to move, and hold `Cmd` or `Ctrl` while scrolling to zoom.
+Keys: `Enter` open, `n` next item, `q` queue, `m` machines, `d` dismiss or mark reviewed, `t` timeline, `Esc` back, `0` fit the map, `e` edit the map, `s` collapse the sidebar to its icons. Click empty space on the map to close the open panels. Drag or scroll to move, and hold `Cmd` or `Ctrl` while scrolling to zoom.
 
 **Interruptions:** notifications for critical approvals start off. Turn them on in Settings; they need a Switchboard tab open. Everything else waits for a break: when you finish an item, or every 25 minutes.
 
@@ -123,11 +123,17 @@ See the agents of your other machines on this page too. Each machine needs its o
     sb machine list              # how each connection is
     sb machine remove gpu-box    # disconnects. What was copied stays here, and your rules there
 
-Its sessions join the map and the queue, and every card then shows its machine. It goes through your own SSH settings and keys, so `ssh gpu-box` must work without asking for a password. Nothing listens on a port.
+Or use the button at the top right of the map. Its panel shows each machine's connection and running agents.
 
-- **You cannot answer them here yet.** A request shows up in the queue, but you answer it in the agent's terminal on that machine.
-- **If the connection drops,** its cards say "last known", and its agents carry on. It reconnects by itself and catches up on everything it missed.
-- **Mark reviewed** counts on both machines, whichever page you press it on. Dismissing a request only takes it out of the queue on the page where you do it.
+![The map with agents of two machines, and a line from an agent to the one it started on the other machine. On the right, the panel of machines](docs/images/machines.png)
+
+Its sessions join the map and the queue, and every card then shows its machine. You answer them and use their terminals as if they ran here. It goes through your own SSH settings and keys, so `ssh gpu-box` must work without asking for a password. Nothing listens on a port.
+
+- **Only this page shows all machines.** The others show just their own sessions, and cannot see or control anything here.
+- **If the connection drops,** its cards say "last known" and cannot be answered, and its agents carry on. It reconnects by itself and catches up on everything it missed. An answer that was on its way is not sent again, so look at the request once more.
+- **Disconnect** takes its sessions off the map until you connect it again. **Hide** does too, but it stays connected, and its critical approvals still reach your queue.
+- **On both machines,** whichever page you use: marking as reviewed, deleting, restoring, and adding to or removing from the Archive. The latest action wins. **Only on the page where you do it:** dismissing a request, pinning, hiding, names, and places on the map.
+- **An agent that starts another** with `herdr agent start`, here or with `--machine`, is joined to it by a line. Started any other way, it has no line.
 - **Risk rules:** your changes on this page's Rules apply on every connected machine, and replace the ones made on its own page.
 - **The same repository on two machines** counts as two folders. Drag the first session from the new one into your project, and later ones follow.
 - **Files and raw payloads** stay on that machine until you open them, so you need the connection to see them the first time. Sessions there are saved to the Archive only when you press the button.

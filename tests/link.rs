@@ -51,6 +51,11 @@ impl World {
     fn there(&self) -> Daemon {
         Daemon::start(&self.at("box"))
     }
+    /// The network stops passing anything on, without either side noticing.
+    fn freeze(&self) {
+        let pid = fs::read_to_string(self.at("ssh.pid")).unwrap();
+        assert!(std::process::Command::new("kill").args(["-STOP", pid.trim()]).status().unwrap().success());
+    }
     fn machine(&self, args: &[&str]) -> String {
         let o = sb(&self.at("hub"), &[&["machine"], args].concat()).output().unwrap();
         String::from_utf8(o.stdout).unwrap() + &String::from_utf8(o.stderr).unwrap()
@@ -80,6 +85,15 @@ fn bash(id: &str, command: &str) -> Value {
 fn ask(home: &Path, session: &str, id: &str, command: &str) -> Held {
     say(home, session, "PreToolUse", bash(id, command));
     Held::start(home, &payload(session, "PermissionRequest", json!({"tool_name": "Bash", "tool_input": {"command": command}})))
+}
+fn answer(d: &Daemon, id: &Value, with: Value) -> (u16, Value) {
+    d.send("POST", &format!("/api/v1/events/{id}/answer"), with)
+}
+/// Waits for a request of this session that can be answered from here, and returns its id.
+fn answerable(d: &Daemon, session: &str) -> Value {
+    let id = |v: &Value| item(v, session).map(|i| i["event"]["id"].clone());
+    let inbox = d.until("/api/v1/inbox", |v| id(v).is_some_and(|id| v["answerable"].as_array().unwrap().contains(&id)));
+    id(&inbox).unwrap()
 }
 fn item(inbox: &Value, session: &str) -> Option<Value> {
     inbox["items"].as_array().unwrap().iter().find(|i| i["event"]["session_id"] == session).cloned()
@@ -130,9 +144,10 @@ fn sessions_of_both_machines_are_on_one_map_and_in_one_queue() {
     assert_eq!(hub.get(&format!("/api/v1/events/{}/raw", i["event"]["id"]))["hook_event_name"], "PermissionRequest");
     drop(held);
 
-    // Removing it leaves what was copied, and adding it again goes on from there.
+    // Removing it takes its sessions off the map and keeps what was copied. Adding it again goes on from there.
     let before = story(&hub, "m1.same");
     assert!(w.machine(&["remove", "box"]).contains("Removed box") && w.machine(&["remove", "box"]).contains("no machine called box"));
+    hub.until("/api/v1/overview", |v| v.as_array().unwrap().len() == 2);
     say(&w.at("box"), "same", "Stop", json!({"last_assistant_message": "done"}));
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(story(&hub, "m1.same"), before);
@@ -179,14 +194,14 @@ fn a_dropped_connection_approves_nothing() {
     w.machine(&["add", "box"]);
     say(&w.at("box"), "s", "UserPromptSubmit", json!({"prompt": "go"}));
     let mut held = ask(&w.at("box"), "s", "c1", "make a");
-    let inbox = hub.until("/api/v1/inbox", |v| item(v, "m1.s").is_some_and(|i| i["kind"] == "approval"));
-    let id = item(&inbox, "m1.s").unwrap()["event"]["id"].as_i64().unwrap();
-    let allow = || hub.send("POST", &format!("/api/v1/events/{id}/answer"), json!({"allow": true, "confirmed": true})).0;
-    assert_eq!((&inbox["answerable"], allow()), (&json!([]), 409), "answers over the link come later");
+    let id = answerable(&hub, "m1.s");
+    let yes = json!({"allow": true, "confirmed": true});
 
     w.drop_link();
     let down = hub.until("/api/v1/inbox", |v| !up(v));
-    assert!(item(&down, "m1.s").is_some() && allow() == 409, "its last state is still there, but cannot be answered");
+    assert!(item(&down, "m1.s").is_some() && down["answerable"] == json!([]), "its last state is still there, but cannot be answered");
+    let (status, said) = answer(&hub, &id, yes.clone());
+    assert!(status == 409 && said["error"].as_str().unwrap().starts_with("box is not connected"), "{said}");
     assert!(held.waits(), "the agent's own prompt is still open");
     let end = Instant::now() + Duration::from_secs(5); // the next try finds out why
     while !w.machine(&["list"]).contains("Operation timed out. Last heard from less than a minute ago") {
@@ -194,22 +209,34 @@ fn a_dropped_connection_approves_nothing() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    // I answer in the terminal meanwhile. The hub learns of it once the link is back, and approves nothing itself.
+    // My answer gets lost on the way. It is not sent again once the link is back.
     w.back();
-    hub.until("/api/v1/inbox", up);
-    assert!(held.waits() && allow() == 409);
-    let stays = there.get("/api/v1/inbox");
-    assert!(item(&stays, "s").is_some_and(|i| i["kind"] == "approval") && !story(&there, "s").join("").contains("Allowed"));
+    answerable(&hub, "m1.s");
+    w.freeze();
+    std::thread::scope(|all| {
+        let sent = all.spawn(|| answer(&hub, &id, yes.clone()));
+        std::thread::sleep(Duration::from_millis(300));
+        w.drop_link();
+        let (status, said) = sent.join().unwrap();
+        assert!(status == 409 && said["error"].as_str().unwrap().contains("was lost before it confirmed"), "{said}");
+    });
+    w.back();
+    answerable(&hub, "m1.s");
+    assert!(held.waits());
+    assert!(!story(&there, "s").join("").contains("Allowed"));
+
+    // I answer in the terminal while the link is down.
     w.drop_link();
     hub.until("/api/v1/inbox", |v| !up(v));
     say(&w.at("box"), "s", "PostToolUseFailure", json!({"tool_name": "Bash", "tool_input": {"command": "make a"}, "tool_use_id": "c1", "error": "no"}));
     assert_eq!(held.output(), "", "the waiting hook ended without an answer");
     w.back();
     hub.until("/api/v1/inbox", |v| up(v) && item(v, "m1.s").is_none());
+    assert_eq!(answer(&hub, &id, yes).0, 409);
+}
 
-    // A hub that says anything else than what it may say is cut off, and nothing happens.
-    let mut held = ask(&w.at("box"), "s", "c2", "make b");
-    let request = there.until("/api/v1/inbox", |v| v["answerable"] != json!([]))["answerable"][0].clone();
+/// Talks to the box as a hub does, to say what a real one never would.
+fn raw_link(w: &World) -> std::os::unix::net::UnixStream {
     use std::io::{Read, Write};
     let mut link = std::os::unix::net::UnixStream::connect(w.at("box/sb/sb.sock")).unwrap();
     link.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -217,9 +244,264 @@ fn a_dropped_connection_approves_nothing() {
     let mut hello = [0; 9];
     link.read_exact(&mut hello).unwrap();
     assert_eq!(&hello, br#"{"hello":"#);
-    link.write_all(format!("{}\n", json!({"answer": {"id": request, "allow": true}})).as_bytes()).unwrap();
-    link.read_to_end(&mut vec![]).unwrap(); // until the daemon ends it
+    link
+}
+
+#[test]
+fn an_answer_that_is_late_or_cut_off_approves_nothing() {
+    use std::io::{BufRead, BufReader, Write};
+    let w = World::new();
+    let there = w.there();
+    let mut held = ask(&w.at("box"), "s", "c1", "make a");
+    let id = answerable(&there, "s");
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    let text = |at: i64| json!({"ask": {"id": 7, "what": {"answer": {"event": id, "at": at, "answer": {"allow": true}}}}}).to_string();
+
+    let mut link = raw_link(&w);
+    link.write_all(&text(now()).as_bytes()[..60]).unwrap();
+    drop(link);
+    assert!(held.waits(), "the connection ended in the middle of it");
+    let mut link = raw_link(&w);
+    link.write_all(text(now()).as_bytes()).unwrap(); // all but the line end
+    drop(link);
     assert!(held.waits());
+
+    let mut link = raw_link(&w);
+    link.write_all(format!("{{\"from\":0}}\n{}\n", text(now() - 11_000)).as_bytes()).unwrap();
+    let mut lines = BufReader::new(link.try_clone().unwrap()).lines().map(Result::unwrap);
+    let reply = |mut l: &mut dyn Iterator<Item = String>| Iterator::find(&mut l, |l| l.starts_with(r#"{"reply":"#)).unwrap();
+    let said = reply(&mut lines);
+    assert!(said.contains("took too long"), "{said}");
+    assert!(held.waits());
+
+    // And something that it does not know ends the link.
+    let mut other = raw_link(&w);
+    other.write_all(format!("{}\n", json!({"allow_all": true})).as_bytes()).unwrap();
+    std::io::Read::read_to_end(&mut other, &mut vec![]).unwrap();
+    assert!(held.waits());
+
+    link.write_all((text(now()) + "\n").as_bytes()).unwrap();
+    let said = reply(&mut lines);
+    assert!(said.contains(r#""Ok":null"#) && held.output().contains("allow"), "{said}");
+}
+
+#[test]
+fn i_answer_requests_of_another_machine() {
+    let w = World::new();
+    let (hub, there) = (w.hub(), w.there());
+    w.machine(&["add", "box"]);
+    say(&w.at("box"), "s", "UserPromptSubmit", json!({"prompt": "go"}));
+    let held = ask(&w.at("box"), "s", "c1", "make a");
+    let id = answerable(&hub, "m1.s");
+    assert_eq!(answer(&hub, &id, json!({"allow": true})).0, 200);
+    let inbox = hub.get("/api/v1/inbox");
+    assert!(item(&inbox, "m1.s").is_none() && inbox["answerable"] == json!([]), "the page knows at once: {inbox}");
+    assert!(held.output().contains(r#""behavior":"allow""#));
+    assert_eq!(answer(&hub, &id, json!({"allow": true})).0, 409, "only once");
+
+    let mut held = ask(&w.at("box"), "s", "c2", "git push --force");
+    let id = answerable(&hub, "m1.s");
+    assert_eq!(answer(&hub, &id, json!({"allow": true})).0, 428, "critical");
+    assert!(held.waits());
+    assert_eq!(answer(&hub, &id, json!({"allow": false, "message": "not today"})).0, 200);
+    assert!(held.output().contains("not today"));
+    assert_eq!(story(&hub, "m1.s"), story(&there, "s"));
+}
+
+#[test]
+fn i_type_to_an_agent_on_another_machine() {
+    if std::process::Command::new("tmux").arg("-V").output().is_err() {
+        eprintln!("skipped: tmux is not installed");
+        return;
+    }
+    let w = World::new();
+    let (hub, there) = (w.hub(), w.there());
+    w.machine(&["add", "box"]);
+    let tmux = Tmux(w.at("t.sock").to_str().unwrap().to_owned());
+    tmux.run(&["new-session", "-d", "-x", "100", "-y", "30", "PS1='$ ' sh"]);
+    let about = tmux.run(&["display-message", "-p", "#{socket_path},#{pid},0 #{pane_id}"]);
+    let (server, pane) = about.split_once(' ').unwrap();
+    let report = |event: &str, extra: Value| Held::start_in(&w.at("box"), &payload("s", event, extra), &[("TMUX", server), ("TMUX_PANE", pane)]);
+    report("UserPromptSubmit", json!({"prompt": "hi"})).output();
+    hub.until("/api/v1/sessions", |v| v[0]["session_id"] == "m1.s");
+    hub.until("/api/v1/sessions/m1.s/card", |v| v["terminal"] == true);
+
+    let text = tungstenite::Message::text::<String>;
+    let keys = |k: &str| tungstenite::Message::binary(k.as_bytes().to_vec());
+    let mut ws = terminal(&hub, "m1.s", &hub.token).unwrap();
+    let all = read(&mut ws, |t| t.contains('$') && t.contains(r#"{"size":[70,20]}"#));
+    assert!(all.contains(r#"{"locked":null}"#), "{all}");
+    ws.send(keys("echo on$((40+2))e é\r")).unwrap();
+    read(&mut ws, |t| t.contains("on42e é"));
+    // More than may be on its way at once, so it has to go on as the page reads.
+    ws.send(keys("for i in $(seq 1 3000); do echo line$i; done; echo al$((40+2))l\r")).unwrap();
+    read(&mut ws, |t| t.contains("al42l"));
+
+    // A prompt opens: keys go nowhere until I unlock it there.
+    report("PreToolUse", bash("c1", "make a")).output();
+    let held = report("PermissionRequest", json!({"tool_name": "Bash", "tool_input": {"command": "make a"}}));
+    answerable(&hub, "m1.s");
+    ws.send(keys("echo lo$((40+2))st\r")).unwrap();
+    let all = read(&mut ws, |t| t.contains(r#"{"locked":["#));
+    let id: i64 = all.rsplit_once(r#"{"locked":["#).unwrap().1.split(']').next().unwrap().parse().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!tmux.run(&["capture-pane", "-p"]).contains("lo42st"));
+    ws.send(text(json!({"unlock": id}).to_string())).unwrap();
+    read(&mut ws, |t| t.contains(r#"{"locked":null}"#));
+    ws.send(keys("echo un$((40+2))locked\r")).unwrap();
+    read(&mut ws, |t| t.contains("un42locked"));
+    report("PostToolUse", bash("c1", "make a")).output();
+    assert_eq!(held.output(), "");
+
+    // The link drops: the page is told, the shell goes on, and I can open it again.
+    w.drop_link();
+    let all = read(&mut ws, |t| t.contains(r#"{"closed":"#));
+    assert!(all.contains("box is no longer connected."), "{all}");
+    hub.until("/api/v1/sessions/m1.s/card", |v| v["terminal"] == false);
+    let mut ws = terminal(&hub, "m1.s", &hub.token).unwrap();
+    assert!(read(&mut ws, |t| t.contains(r#"{"closed":"#)).contains("box is not connected."));
+    w.back();
+    hub.until("/api/v1/sessions/m1.s/card", |v| v["terminal"] == true);
+    let mut ws = terminal(&hub, "m1.s", &hub.token).unwrap();
+    read(&mut ws, |t| t.contains("un42locked"));
+    tmux.run(&["kill-pane", "-t", pane]);
+    read(&mut ws, |t| t.contains(r#"{"closed":"The"#));
+    assert!(there.get("/api/v1/sessions")[0]["session_id"] == "s");
+}
+
+#[test]
+fn deleting_and_archiving_count_on_both_sides() {
+    let w = World::new();
+    let (hub, there) = (w.hub(), w.there());
+    w.machine(&["add", "box"]);
+    let file = w.at("t.jsonl");
+    fs::write(&file, json!({"type": "user", "uuid": "1", "message": {"role": "user", "content": "private plan"}}).to_string() + "\n").unwrap();
+    for s in ["a", "b", "c"] {
+        say(&w.at("box"), s, "UserPromptSubmit", json!({"prompt": format!("goal {s}"), "transcript_path": file}));
+    }
+    hub.until("/api/v1/sessions", |v| v.as_array().unwrap().len() == 3);
+    let delete = |d: &Daemon, s: &str| assert_eq!(d.send("POST", "/api/v1/trash", json!({"key": format!("session:{s}")})).0, 200);
+    let post = |d: &Daemon, path: &str| assert_eq!(d.send("POST", path, json!({})).0, 200, "{path}");
+    let gone = |d: &Daemon, s: &str| d.until("/api/v1/trash", |v| v.as_array().unwrap().iter().any(|e| e["key"] == format!("session:{s}")));
+    let back = |d: &Daemon, s: &str| d.until("/api/v1/sessions", |v| v.as_array().unwrap().iter().any(|e| e["session_id"] == s));
+
+    delete(&hub, "m1.a");
+    gone(&there, "a");
+    post(&there, "/api/v1/sessions/a/restore");
+    back(&hub, "m1.a");
+    delete(&there, "b");
+    gone(&hub, "m1.b");
+
+    // Apart from each other, and then the latest wins.
+    w.drop_link();
+    hub.until("/api/v1/inbox", |v| !up(v));
+    delete(&hub, "m1.a");
+    delete(&hub, "m1.c");
+    std::thread::sleep(Duration::from_millis(5));
+    post(&hub, "/api/v1/sessions/m1.b/restore");
+    delete(&there, "a");
+    post(&there, "/api/v1/sessions/a/restore");
+    w.back();
+    gone(&there, "c");
+    back(&there, "b");
+    back(&hub, "m1.a");
+    back(&there, "a");
+
+    // Saved there: the conversation comes here too. Taken out here, it goes there.
+    let saved = |d: &Daemon, n: usize| d.until("/api/v1/archive", |v| v.as_array().unwrap().len() == n);
+    assert_eq!(there.send("POST", "/api/v1/archive", json!({"session_id": "a"})).0, 200);
+    let all = saved(&hub, 1);
+    assert_eq!((&all[0]["session_id"], &all[0]["title"]), (&json!("m1.a"), &json!("private plan")));
+    post(&hub, "/api/v1/sessions/m1.a/unarchive");
+    saved(&there, 0);
+    w.drop_link();
+    hub.until("/api/v1/inbox", |v| !up(v));
+    assert_eq!(there.send("POST", "/api/v1/archive", json!({"session_id": "b"})).0, 200);
+    w.back();
+    assert_eq!(saved(&hub, 1)[0]["session_id"], "m1.b");
+    hub.until("/api/v1/inbox", up);
+    assert_eq!(hub.send("POST", "/api/v1/archive", json!({"session_id": "m1.a"})).0, 200);
+    saved(&there, 2);
+}
+
+#[test]
+fn a_machine_leaves_the_map_when_i_disconnect_or_hide_it() {
+    let w = World::new();
+    let (hub, there) = (w.hub(), w.there());
+    say(&w.at("hub"), "here", "UserPromptSubmit", json!({"prompt": "go"}));
+    say(&w.at("box"), "s", "UserPromptSubmit", json!({"prompt": "go"}));
+    say(&w.at("box"), "t", "UserPromptSubmit", json!({"prompt": "go"}));
+    let (_a, _b) = (ask(&w.at("box"), "s", "c1", "make a"), ask(&w.at("box"), "t", "c2", "git push --force"));
+    let order = |what: &str, name: &str| assert_eq!(hub.send("POST", "/api/v1/machines", json!({"do": what, "name": name})).0, 200);
+    order("add", "box"); // without waiting for it
+    let map = |n: usize| hub.until("/api/v1/overview", |v| v.as_array().unwrap().len() == n);
+    map(3);
+    let queue = |want: &[&str]| {
+        hub.until("/api/v1/inbox", |v| {
+            let mut all: Vec<&str> = v["items"].as_array().unwrap().iter().map(|i| i["event"]["session_id"].as_str().unwrap()).collect();
+            all.sort_unstable();
+            all == want
+        })
+    };
+    queue(&["m1.s", "m1.t"]);
+
+    order("hide", "box");
+    map(1);
+    let inbox = queue(&["m1.t"]); // the critical one
+    assert!(inbox["working"] == 1 && inbox["machines"][1]["hidden"] == true, "{inbox}");
+    let panel = hub.get("/api/v1/machines");
+    assert_eq!(panel["sessions"].as_array().unwrap().iter().map(|s| (s["session_id"].clone(), s["status"].clone())).collect::<Vec<_>>(), [(json!("here"), json!("working")), (json!("m1.s"), json!("approval")), (json!("m1.t"), json!("approval"))]);
+    assert_eq!(hub.get("/api/v1/overview?open=m1.s").as_array().unwrap().len(), 2, "opened from the panel, it is there while I look");
+    order("hide", "");
+    map(0);
+    order("show", "");
+    order("show", "box");
+    map(3);
+
+    order("pause", "box");
+    map(1);
+    let inbox = queue(&[]);
+    assert_eq!((&inbox["machines"][1]["state"], &inbox["machines"][1]["listed"]), (&json!("disconnected"), &json!(true)));
+    assert!(w.machine(&["list"]).contains("box  disconnected"));
+    say(&w.at("box"), "u", "UserPromptSubmit", json!({"prompt": "meanwhile"}));
+    there.until("/api/v1/sessions", |v| v.as_array().unwrap().iter().any(|s| s["session_id"] == "u"));
+    order("add", "box");
+    map(4); // and nothing was missed
+    order("remove", "box");
+    map(1);
+    assert!(w.machine(&["list"]).contains("No other machines") && hub.get("/api/v1/inbox")["machines"][1]["listed"] == false);
+    assert_eq!(hub.send("POST", "/api/v1/machines", json!({"do": "add", "name": "-oX"})).0, 400);
+}
+
+#[test]
+fn an_agent_started_on_the_other_machine_is_joined_to_the_first() {
+    let w = World::new();
+    fs::write(w.at("bin/herdr"), "#!/bin/sh\n[ \"$*\" = 'machine list --json' ] && echo '[{\"id\":\"x1\",\"label\":\"gpu\",\"target\":\"me@box\"}]'\n").unwrap();
+    fs::set_permissions(w.at("bin/herdr"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths([w.at("bin")].into_iter().chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+    let hub = Daemon::start_with(&w.at("hub"), &[("SB_SSH", &w.at("ssh")), ("PATH", Path::new(&path))]);
+    let _there = w.there();
+    w.machine(&["add", "box"]);
+    let report = |home: &str, session: &str, pane: &str, event: &str, extra: Value| {
+        Held::start_in(&w.at(home), &payload(session, event, extra), &[("HERDR_SOCKET_PATH", "/run/herdr.sock"), ("HERDR_PANE_ID", pane)]).output();
+    };
+    report("hub", "first", "w1:p1", "UserPromptSubmit", json!({"prompt": "lead", "cwd": "/shop"}));
+    let key = hub.send("POST", "/api/v1/projects", json!({"name": "Shop"})).1["key"].clone();
+    hub.until("/api/v1/sessions", |v| v[0]["session_id"] == "first");
+    assert_eq!(hub.send("POST", "/api/v1/moves", json!({"key": "session:first", "to": key})).0, 200);
+    // The same pane is in use here too, by an agent that has nothing to do with it.
+    report("hub", "other", "w1:p7", "UserPromptSubmit", json!({"prompt": "other", "cwd": "/else"}));
+
+    let call = bash("c1", r#"herdr --machine gpu agent start helper --kind claude --pane "$PANE""#);
+    report("hub", "first", "w1:p1", "PreToolUse", call.clone());
+    report("box", "second", "w1:p7", "SessionStart", json!({"source": "startup", "cwd": "/work"}));
+    let mut end = call;
+    end["tool_response"] = json!({"stdout": r#"{"id":"cli:agent:start","result":{"agent":{"agent":"claude","pane_id":"w1:p7"},"type":"agent_started"}}"#});
+    report("hub", "first", "w1:p1", "PostToolUse", end);
+    let map = hub.until("/api/v1/overview", |v| v.as_array().unwrap().iter().any(|n| n["parent"] == "first"));
+    let of = |id: &str| map.as_array().unwrap().iter().find(|n| n["session_id"] == id).unwrap().clone();
+    assert_eq!((&of("m1.second")["parent"], &of("other")["parent"]), (&json!("first"), &Value::Null));
+    assert!(of("m1.second")["project"] == of("first")["project"] && of("other")["project"].is_null());
 }
 
 #[test]

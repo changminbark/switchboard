@@ -1,4 +1,5 @@
 //! Deleted sessions, alone or as a whole project or group, and those that were inactive for two weeks. They keep their place for 30 days, then their data is erased.
+use crate::choices::{self, What};
 use crate::layout::{self, Key};
 use crate::store::Store;
 use crate::views;
@@ -49,10 +50,23 @@ pub fn put(store: &Store, key: &str, now: i64) -> Result<i64> {
         let id = store.db.last_insert_rowid();
         for s in &sessions {
             store.set_session(s, "trash_id", id)?;
+            choices::choose(store, s, What::Trash, true, now)?;
         }
         layout::settle_focus(store)?;
         Ok(id)
     })
+}
+
+/// Deletes a session here because I deleted it on another machine. Its 30 days began there. One that went to the trash by
+/// itself becomes one that I deleted.
+pub fn follow(store: &Store, session: &str, ts: i64) -> Result<()> {
+    wake(store, session, ts)?;
+    if !layout::Layout::load(store)?.trashed(session) {
+        store.exec("INSERT INTO trash (key, ts) VALUES ('session:' || ?, ?)", &[&session, &ts])?;
+        store.set_session(session, "trash_id", store.db.last_insert_rowid())?;
+        layout::settle_focus(store)?;
+    }
+    Ok(())
 }
 
 /// Moves each session that has been inactive for two weeks, unless it is pinned, to the trash, as an entry of its own. Returns how many.
@@ -117,6 +131,7 @@ pub fn restore(store: &Store, id: i64, now: i64) -> Result<bool> {
             let seen: Option<i64> = store.db.query_row("SELECT MAX(ts) FROM events WHERE session_id = ?", [s], |r| r.get(0))?;
             let recent = seen.is_some_and(|t| t > deleted - DAY) && !views::ended(store, s)?;
             take_out(store, s, now)?;
+            choices::choose(store, s, What::Trash, false, now)?;
             if recent || i == 0 {
                 show_until(store, s, now + DAY)?;
             }
@@ -133,6 +148,24 @@ pub fn take_out(store: &Store, session: &str, now: i64) -> Result<bool> {
         store.exec("DELETE FROM trash WHERE NOT kept AND id NOT IN (SELECT trash_id FROM sessions WHERE trash_id IS NOT NULL)", &[])?;
     }
     Ok(was)
+}
+
+/// Takes one session out because I restored it, and shows it for a day. False if it was not there.
+pub fn restore_one(store: &Store, session: &str, now: i64) -> Result<bool> {
+    store.atomic(|| {
+        let was = take_out(store, session, now)?;
+        if was {
+            show_until(store, session, now + DAY)?;
+            choices::choose(store, session, What::Trash, false, now)?;
+        }
+        Ok(was)
+    })
+}
+
+/// When I deleted it, unless it went there by itself.
+pub fn deleted_at(store: &Store, session: &str) -> Result<Option<i64>> {
+    let mut q = store.db.prepare_cached("SELECT t.ts FROM sessions s JOIN trash t ON t.id = s.trash_id WHERE s.session_id = ? AND NOT t.auto")?;
+    Ok(q.query_row([session], |r| r.get(0)).optional()?)
 }
 
 /// Keeps a session on the map until then, however old it is.
@@ -172,7 +205,11 @@ fn erase(store: &Store, id: i64, key: &str) -> Result<()> {
         format!("DELETE FROM events WHERE session_id IN {THESE}"),
         // Some payloads, such as streamed text, have no event.
         format!("DELETE FROM raw WHERE json_extract(body, '$.session_id') IN {THESE} AND NOT EXISTS (SELECT 1 FROM events e WHERE e.raw_ref = raw.id)"),
+        format!("DELETE FROM choices WHERE session_id IN {THESE}"),
+        format!("DELETE FROM spawns WHERE parent IN {THESE}"),
         "DELETE FROM feed WHERE ?1 AND kind IN ('event', 'risk', 'review') AND row NOT IN (SELECT id FROM events)".into(),
+        "DELETE FROM feed WHERE ?1 AND kind = 'choice' AND row NOT IN (SELECT id FROM choices)".into(),
+        "DELETE FROM feed WHERE ?1 AND kind = 'spawn' AND row NOT IN (SELECT id FROM spawns)".into(),
         "DELETE FROM sessions WHERE trash_id = ?".into(),
         "DELETE FROM trash WHERE id = ?".into(),
     ] {

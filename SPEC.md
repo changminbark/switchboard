@@ -16,7 +16,7 @@ Running agents on different tasks makes me the bottleneck. Every switch costs me
 
 ## Status
 
-Updated 2027-01-01. Tested on macOS with Claude Code 2.1.358 and Codex CLI 0.180.0. On Linux (Ubuntu 24.04) it was tried with real Claude Code sessions, in tmux and herdr, but not with Codex.
+Updated 2027-01-02. Tested on macOS with Claude Code 2.1.358 and Codex CLI 0.180.0. On Linux (Ubuntu 24.04) it was tried with real Claude Code sessions, in tmux and herdr, but not with Codex.
 
 | Milestone | Status |
 |---|---|
@@ -25,7 +25,7 @@ Updated 2027-01-01. Tested on macOS with Claude Code 2.1.358 and Codex CLI 0.180
 | M2: read-only, Codex | Built. Tested mostly against a scripted stand-in for the model, and not in daily use (`docs/codex.md`) |
 | M3: semantic changes | Done. Not tested with real Codex |
 | M4: respond | Done. Tried with real Claude Code sessions in tmux and herdr, not yet in daily use. Codex is answered in its terminal |
-| M5: multiple machines | Steps 1 and 2 of 5 are done: Linux with real agents, and sessions of all machines on one map and in one queue. Tried between a Mac and a Linux machine, not yet in daily use. Agents on another machine are still answered there |
+| M5: multiple machines | Built. Tried with real Claude Code sessions between a Mac and a Linux machine, in herdr and tmux: answers, terminals, a line, and a dropped connection. Not yet in daily use |
 | M6: desktop app | Not started |
 | First public release | Not started |
 
@@ -270,14 +270,19 @@ So herdr says where the machines are, and Switchboard has its own link to each. 
 - expanded: its running sessions, each with its harness, status and project. Clicking one opens it
 - **Hide from map:** takes the machine's sessions off the map, out of the queue and out of Chaos mode until I show it again. It stays in the panel, faded. Its critical approvals still reach the queue
 
-**Order,** each step usable by itself:
-1. Done: Linux with real agents. File times there were up to 1.9 ms behind the clock, and the first change by a shell command came at least 9 ms after its hook, so none was missed (`docs/claude-code.md`)
-2. Done: the link, and sessions from all machines on one map and in one queue. Machines are added with `sb machine add`
-3. the Machines panel, disconnecting, and passing on what I archive, delete and restore
-4. answers and terminals over the link
-5. lines between agents
+**How answers stay safe over a slow or broken link:**
+- An answer is sent once, and never again by itself. If the link breaks before the reply, the page says so, and the request stays open if the answer did not arrive.
+- The other machine refuses an answer that arrives more than 10 s after I gave it, judged by its own clock, as its prompt may have changed since.
+- At most 32 messages of a terminal are on their way at once, so one that prints a lot cannot hold up answers and events.
 
-Until step 4, agents on another machine are answered in their own terminal, or on that machine's own page by forwarding its port over SSH. Sessions there are saved to the Archive only by hand, not automatically.
+**Order.** All five steps are built:
+1. Linux with real agents. File times there were up to 1.9 ms behind the clock, and the first change by a shell command came at least 9 ms after its hook, so none was missed (`docs/claude-code.md`)
+2. The link, and sessions from all machines on one map and in one queue
+3. The Machines panel, disconnecting, and passing on what I archive, delete and restore
+4. Answers and terminals over the link
+5. Lines between agents
+
+Sessions on another machine are saved to the Archive only by hand, not automatically.
 
 *Done when:* agents on a Mac and a Linux machine appear on one map and in one queue, and I can answer both and type to both. Dropping the network loses no events and approves nothing. An agent that starts another through herdr on the other machine is joined to it by a line.
 

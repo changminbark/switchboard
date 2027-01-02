@@ -56,6 +56,8 @@ pub struct Outcome {
     pub resolved: Vec<i64>,
     /// Files to look at, before or after a call that may change them.
     pub looks: Vec<Look>,
+    /// It started an agent on a machine that only herdr knows by that name.
+    pub ask_herdr: bool,
 }
 
 impl Ingest {
@@ -367,6 +369,12 @@ impl Ingest {
             risk,
         };
         let id = store.add_event(&d, &x)?;
+        if d.kind == Kind::ToolEnd && d.detail_str("command").is_some_and(|c| c.to_lowercase().contains("herdr"))
+            && let Some(end) = store.event(id)?
+        {
+            out.ask_herdr |= crate::spawns::record(store, &end, &self.home)?;
+            crate::spawns::join(store, ts)?;
+        }
         out.looks.extend(self.look(&d, action, id, ts, raw, root));
         // Working in a deleted session again brings it back.
         if d.kind == Kind::Prompt && d.actor == Actor::User {

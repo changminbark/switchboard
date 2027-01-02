@@ -129,6 +129,17 @@ pub fn launch(store: &Store, session: &str, folder: &str) -> Result<()> {
     store.set_session(session, "project", project)
 }
 
+/// Puts a session that an agent started into that agent's project, if its own folder has none.
+pub fn adopt(store: &Store, session: &str, parent: &str) -> Result<()> {
+    let layout = Layout::load(store)?;
+    let folder: Option<String> = store.db.prepare_cached("SELECT folder FROM sessions WHERE session_id = ?")?.query_row([session], |r| r.get(0)).optional()?.flatten();
+    let owned = folder.map(|f| owner(store, &f)).transpose()?.flatten().is_some();
+    match layout.place(parent).project {
+        Some(p) if !owned && layout.place(session) == Place::default() => store.set_session(session, "project", p),
+        _ => Ok(()),
+    }
+}
+
 fn owner(store: &Store, folder: &str) -> Result<Option<i64>> {
     Ok(store.db.prepare_cached("SELECT project FROM folders WHERE path = ?")?.query_row([folder], |r| r.get(0)).optional()?)
 }

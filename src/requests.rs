@@ -2,8 +2,10 @@
 use crate::adapter::{self, Answer};
 use crate::daemon::App;
 use crate::event::{Event, Kind, Level};
+use crate::link;
 use crate::store::Store;
 use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -140,19 +142,26 @@ pub fn hold(app: &Arc<App>, id: i64, session: String, harness: String, payload: 
 }
 
 /// Why an answer was not passed on.
+#[derive(Debug, Serialize, Deserialize)]
 pub enum Refused {
     /// It was answered elsewhere, or its hook is gone.
     Over,
     /// Critical, and not confirmed.
     Confirm,
     Wrong(String),
+    /// The machine where it waits could not be reached in time.
+    Away(String),
 }
 
-/// Passes my answer to the hook that waits for it, and records it once it has arrived.
-pub async fn answer(app: &Arc<App>, id: i64, answer: Answer, now: i64) -> Result<Result<String, Refused>> {
+/// Passes my answer to the hook that waits for it, and records it once it has arrived. On another machine, the daemon
+/// there does this.
+pub async fn answer(app: &Arc<App>, id: i64, answer: Answer, now: i64) -> Result<Result<(), Refused>> {
     let Some(event) = app.store().event(id)? else { return Ok(Err(Refused::Over)) };
     if answer.allow && event.risk.level == Level::Critical && !answer.confirmed {
         return Ok(Err(Refused::Confirm));
+    }
+    if let Some((Some(machine), there)) = event.origin.as_deref().map(link::split) {
+        return app.links.answer(app, machine, there.parse()?, answer).await;
     }
     let (session, delivered) = {
         let mut waiting = lock(&app.requests.waiting);
@@ -185,5 +194,5 @@ pub async fn answer(app: &Arc<App>, id: i64, answer: Answer, now: i64) -> Result
         app.requests.recorded(&store, &session, false)?;
     }
     let _ = app.updates.send(json!({"type": "change", "session_id": session}));
-    Ok(Ok(session))
+    Ok(Ok(()))
 }

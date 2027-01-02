@@ -90,7 +90,7 @@ pub struct Message {
 }
 
 /// My answer to a request.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Answer {
     pub allow: bool,

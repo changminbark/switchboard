@@ -1,23 +1,32 @@
 //! The machine's side of a link: says what happened here, and hands over what the hub asks for.
-use super::{Ask, BEAT, Down, Hello, PROTOCOL, Review, Row, SILENCE, Up, line, lines, split};
+use super::{Ask, BEAT, Down, FromTerminal, Hello, LATE, PROTOCOL, Review, Row, SILENCE, ToTerminal, Up, WINDOW, line, lines, split};
+use crate::adapter::Answer;
+use crate::choices::{self, Choice, What};
 use crate::event::Kind;
 use crate::daemon::{App, now, rulesets};
 use crate::risk::Rulesets;
 use crate::store::Store;
-use crate::{archive, changes};
+use crate::requests::{self, Refused};
+use crate::terminal::{self, Page};
+use crate::{archive, changes, spawns};
 use anyhow::{Context, Result, bail};
+use axum::extract::ws::Message;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::io::{AsyncWriteExt, AsyncWrite};
 use tokio::net::UnixStream;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
 /// One message holds at most about this much, so that answers to what the hub asks are not held up for long.
 const BATCH: usize = 1 << 20;
 const MAX_ROWS: i64 = 500;
+/// Keys that wait for a terminal. More than this can only mean that it is stuck.
+const KEYS: usize = 1024;
 
 /// Serves one hub until either side ends.
 pub async fn serve(app: Arc<App>, conn: UnixStream) {
@@ -38,6 +47,11 @@ async fn run(app: &Arc<App>, conn: UnixStream) -> Result<()> {
     let hello = hello(&app.store())?;
     send(&mut to, &Up::Hello(hello)).await?;
     let (answer, mut answers) = mpsc::channel(16);
+    // What an answer changed has to arrive before the word that it worked.
+    let (done, mut answered) = mpsc::channel(16);
+    let mut after: Vec<Up> = vec![];
+    let mut answerable = None;
+    let mut terminals: HashMap<u64, Terminal> = HashMap::new(); // dropping one closes it
     let mut at: Option<i64> = None;
     let mut heard = Instant::now();
     let mut beat = tokio::time::interval(BEAT);
@@ -49,6 +63,17 @@ async fn run(app: &Arc<App>, conn: UnixStream) -> Result<()> {
             if upto > from {
                 send(&mut to, &Up::Rows { rows, upto }).await?;
                 (at, more) = (Some(upto), true);
+            }
+            if !more {
+                for reply in after.drain(..) {
+                    send(&mut to, &reply).await?;
+                }
+                let mut now = app.requests.answerable();
+                now.sort_unstable();
+                if answerable.as_ref() != Some(&now) {
+                    send(&mut to, &Up::Answerable(now.clone())).await?;
+                    answerable = Some(now);
+                }
             }
         }
         tokio::select! {
@@ -69,6 +94,37 @@ async fn run(app: &Arc<App>, conn: UnixStream) -> Result<()> {
                             let _ = app.updates.send(json!({"type": "change", "session_id": session}));
                         }
                     }
+                    Down::Choices(all) => {
+                        let a = app.clone();
+                        tokio::task::spawn_blocking(move || take_choices(&a, all)).await??;
+                    }
+                    Down::Ask { id, what: Ask::Answer { event, at, answer } } => {
+                        let (a, done) = (app.clone(), done.clone());
+                        // Also finished if the link drops now: it has arrived in time.
+                        tokio::spawn(async move {
+                            let said = take_answer(&a, event, at, answer).await;
+                            let error = said.as_ref().err().map(|e| format!("{e:#}"));
+                            let _ = done.send(Up::Reply { id, value: said.ok(), error }).await;
+                        });
+                    }
+                    Down::Terminal { id, what: ToTerminal::Open { session, cols, rows } } => {
+                        let (send, keys) = mpsc::channel(KEYS);
+                        let room = Arc::new(Semaphore::new(WINDOW));
+                        let page = Remote { id, to: answer.clone(), keys, room: room.clone() };
+                        // Only its own sessions have a pane here.
+                        let task = tokio::spawn(terminal::serve(app.clone(), session, cols, rows, page)).abort_handle();
+                        terminals.insert(id, Terminal { keys: send, room, task });
+                    }
+                    Down::Terminal { id, what: ToTerminal::Close } => {
+                        terminals.remove(&id);
+                    }
+                    Down::Terminal { id, what } => {
+                        let stuck = terminals.get(&id).is_some_and(|t| t.take(what).is_err());
+                        if stuck {
+                            terminals.remove(&id);
+                            send(&mut to, &Up::Terminal { id, what: FromTerminal::Closed }).await?;
+                        }
+                    }
                     Down::Ask { id, what } => {
                         let (a, answer) = (app.clone(), answer.clone());
                         tokio::task::spawn_blocking(move || {
@@ -80,18 +136,89 @@ async fn run(app: &Arc<App>, conn: UnixStream) -> Result<()> {
                     Down::Beat => {}
                 }
             }
+            Some(reply) = answered.recv() => after.push(reply),
             Some(reply) = answers.recv() => send(&mut to, &reply).await?,
             _ = beat.tick() => {
                 if heard.elapsed() > SILENCE {
                     bail!("the hub went silent");
                 }
-                send(&mut to, &Up::Beat).await?;
+                send(&mut to, &Up::Beat(now())).await?;
             }
             // Missed updates do not matter, since the feed is read again each time.
             _ = updates.recv(), if !more => {}
             _ = std::future::ready(()), if more => {}
         }
     }
+}
+
+/// A terminal that is open on the hub's page.
+struct Terminal {
+    keys: mpsc::Sender<Message>,
+    room: Arc<Semaphore>,
+    task: AbortHandle,
+}
+
+impl Terminal {
+    fn take(&self, what: ToTerminal) -> Result<()> {
+        let message = match what {
+            ToTerminal::Keys(keys) => Message::binary(STANDARD.decode(keys)?),
+            ToTerminal::Text(text) => Message::text(text),
+            ToTerminal::Seen => {
+                self.room.add_permits(1);
+                return Ok(());
+            }
+            ToTerminal::Open { .. } | ToTerminal::Close => return Ok(()),
+        };
+        match self.keys.try_send(message) {
+            Err(mpsc::error::TrySendError::Full(_)) => bail!("it is stuck"),
+            _ => Ok(()), // or it has just ended, and has said so
+        }
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        self.task.abort(); // which ends the multiplexer's helper too, but not the agent
+    }
+}
+
+/// The hub's page, as a terminal here sees it.
+struct Remote {
+    id: u64,
+    to: mpsc::Sender<Up>,
+    keys: mpsc::Receiver<Message>,
+    /// How many more messages may be on their way.
+    room: Arc<Semaphore>,
+}
+
+impl Page for Remote {
+    async fn send(&mut self, message: Message) -> Result<()> {
+        let what = match message {
+            Message::Binary(screen) => FromTerminal::Screen(STANDARD.encode(screen)),
+            Message::Text(text) => FromTerminal::Text(text.to_string()),
+            _ => return Ok(()),
+        };
+        self.room.acquire().await?.forget(); // given back once the page has it
+        Ok(self.to.send(Up::Terminal { id: self.id, what }).await?)
+    }
+    async fn next(&mut self) -> Option<Message> {
+        self.keys.recv().await
+    }
+    async fn close(&mut self) {
+        let _ = self.to.send(Up::Terminal { id: self.id, what: FromTerminal::Closed }).await;
+    }
+}
+
+/// Uses my answer as if I had given it on this machine's own page, or says why not.
+async fn take_answer(app: &Arc<App>, event: i64, at: i64, answer: Answer) -> Result<Value> {
+    let said = if now() - at > LATE {
+        Err(Refused::Away("Your answer took too long to arrive, so it was not used.".into()))
+    } else if own(&app.store(), event)?.is_none() {
+        Err(Refused::Over)
+    } else {
+        requests::answer(app, event, answer, now()).await?
+    };
+    Ok(serde_json::to_value(said)?)
 }
 
 fn hello(store: &Store) -> Result<Hello> {
@@ -136,9 +263,11 @@ fn row(store: &Store, kind: &str, id: i64) -> Result<Option<Row>> {
         "stated" => store.db.prepare_cached("SELECT tool_call_id, body FROM stated WHERE rowid = ?")?
             .query_row([id], |r| Ok((r.get::<_, String>(0)?, Row::Stated { call: r.get(0)?, body: r.get(1)? })))
             .optional()?.filter(|(s, _)| here(s)).map(|x| x.1),
-        "session" => store.db.prepare_cached("SELECT session_id, context_used, context_window, reviewed FROM sessions WHERE rowid = ?")?
-            .query_row([id], |r| Ok((r.get::<_, String>(0)?, Row::Session { session: r.get(0)?, used: r.get(1)?, window: r.get(2)?, reviewed: r.get(3)? })))
+        "session" => store.db.prepare_cached("SELECT session_id, context_used, context_window, reviewed, pane FROM sessions WHERE rowid = ?")?
+            .query_row([id], |r| Ok((r.get::<_, String>(0)?, Row::Session { session: r.get(0)?, used: r.get(1)?, window: r.get(2)?, reviewed: r.get(3)?, pane: r.get::<_, Option<String>>(4)?.and_then(|p| serde_json::from_str(&p).ok()) })))
             .optional()?.filter(|(s, _)| here(s)).map(|x| x.1),
+        "choice" => choices::get(store, id)?.filter(|c| here(&c.session)).map(Row::Choice),
+        "spawn" => spawns::get(store, id)?.filter(|s| here(&s.parent)).map(Row::Spawn),
         _ => None,
     })
 }
@@ -177,6 +306,31 @@ fn take_reviews(store: &Store, all: Vec<Review>, now: i64) -> Result<Vec<String>
     Ok(new)
 }
 
+/// Does what I last did on the hub with sessions of this machine.
+fn take_choices(app: &App, all: Vec<Choice>) -> Result<()> {
+    let mut save = vec![];
+    for c in all.into_iter().filter(|c| split(&c.session).0.is_none()) {
+        let new = {
+            let store = app.store();
+            store.atomic(|| choices::take(&store, &c, now()))?
+        };
+        if new {
+            let _ = app.updates.send(json!({"type": "change", "session_id": c.session}));
+            if c.what == What::Archive && c.yes {
+                save.push(c.session);
+            }
+        }
+    }
+    for session in save {
+        // Without a transcript there is nothing to save, which must not end the link.
+        if let Err(e) = app.archive(&session, false) {
+            eprintln!("sb: could not save {session}: {e:#}");
+        }
+        let _ = app.updates.send(json!({"type": "change", "session_id": session}));
+    }
+    Ok(())
+}
+
 fn find(app: &App, what: Ask) -> Result<Value> {
     const GONE: &str = "it is no longer kept there";
     Ok(match what {
@@ -194,6 +348,7 @@ fn find(app: &App, what: Ask) -> Result<Value> {
             let messages = app.conversation(&session)?.map(|c| c.messages).unwrap_or_default();
             archive::to_send(&messages)
         }
+        Ask::Answer { .. } => bail!("answers are taken elsewhere"),
     })
 }
 
@@ -214,7 +369,7 @@ mod tests {
         let id = crate::trash::put(&s, "session:a", 0).unwrap();
         crate::trash::purge(&s, crate::trash::KEEP).unwrap();
         assert!(s.events("1", &[]).unwrap().is_empty() && id > 0);
-        assert_eq!(hello(&s).unwrap().last, upto);
+        assert_eq!(hello(&s).unwrap().last, upto + 1, "only that I deleted it came after");
         waiting(&mut s, "b", "/one", "make", 2000);
         assert_eq!(s.session("b").unwrap()[0].id, 5, "no id is used again either");
         assert_eq!(rows(&s, upto).unwrap().0.len(), 4);
@@ -275,6 +430,6 @@ mod tests {
         }
         s.set_session("a", "context_used", 5).unwrap();
         s.set_session("a", "note", "mine").unwrap();
-        assert_eq!(new(&s), [json!({"session": {"session": "a", "used": 5, "window": null, "reviewed": null}})], "what I added stays here");
+        assert_eq!(new(&s), [json!({"session": {"session": "a", "used": 5, "window": null, "reviewed": null, "pane": null}})], "what I added stays here");
     }
 }

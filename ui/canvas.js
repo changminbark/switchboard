@@ -37,6 +37,31 @@ function wires({ lines, height }, x, y) {
   return svg;
 }
 
+/** A line from an agent to one that it started. `at` gives the card of a session, also while it is being dragged. */
+function link(from, to, at) {
+  const ns = "http://www.w3.org/2000/svg";
+  const g = document.createElementNS(ns, "g");
+  const [path, end] = ["path", "circle"].map((n) => g.appendChild(document.createElementNS(ns, n)));
+  end.setAttribute("r", 4);
+  const draw = () => {
+    const [a, b] = [at(from), at(to)];
+    // From side to side if there is room between them, otherwise from top or bottom.
+    const across = b.x >= a.x + W || a.x >= b.x + W;
+    const [fx, fy, tx, ty] = across ? (b.x > a.x ? [a.x + W, a.y + H / 2, b.x, b.y + H / 2] : [a.x, a.y + H / 2, b.x + W, b.y + H / 2])
+      : b.y > a.y ? [a.x + W / 2, a.y + H, b.x + W / 2, b.y] : [a.x + W / 2, a.y, b.x + W / 2, b.y + H];
+    const bend = Math.max(24, (across ? Math.abs(tx - fx) : Math.abs(ty - fy)) / 2);
+    const [cx, cy] = across ? [Math.sign(tx - fx) * bend, 0] : [0, Math.sign(ty - fy) * bend];
+    path.setAttribute("d", `M${fx} ${fy} C${fx + cx} ${fy + cy} ${tx - cx} ${ty - cy} ${tx} ${ty}`);
+    end.setAttribute("cx", tx - Math.sign(cx) * 4); // whole, just outside the card
+    end.setAttribute("cy", ty - Math.sign(cy) * 4);
+  };
+  draw();
+  return { g, draw };
+}
+let links = [];
+/** The card of a session, moved along with what is being dragged. */
+const cardAt = (key) => { const p = places.get(key), d = grip?.live && p.within.includes(grip.key) ? grip.by : [0, 0]; return { x: p.x + d[0], y: p.y + d[1] }; };
+
 /** Subagents in parent-first order with their depth. */
 function tree(agents) {
   const out = [];
@@ -180,7 +205,7 @@ export function draw(nodes, shown, { focus, muted, selected }) {
   const put = (m, x, y, ...around) => {
     const key = keysOf(m.s).session;
     const dim = held(m.s);
-    places.set(key, { x, y, w: W, h: m.height });
+    places.set(key, { x, y, w: W, h: m.height, within: [key, ...around] });
     if (m.lines.length) add(wires(m, x, y), key, ...around);
     add(card(m.s, x, y, dim && m.s.level !== "critical", selected === key), key, ...around);
     add(bin(key, label(m.s), { left: x + W - 38 + "px", top: y + 8 + "px" }), key, ...around);
@@ -202,7 +227,17 @@ export function draw(nodes, shown, { focus, muted, selected }) {
   }
   for (const c of cards) put(c.m, spots.get(c.key).x, spots.get(c.key).y);
   const active = document.activeElement?.dataset?.node; // keep keyboard focus across redraws
-  world.replaceChildren(...pieces.map((p) => p.el));
+  // Over the frames and under the cards.
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("class", "links");
+  links = nodes.filter((n) => n.parent && places.has("session:" + n.parent)).map((n) => {
+    const l = link("session:" + n.parent, "session:" + n.session_id, cardAt);
+    if (held(n) && nodes.some((p) => p.session_id === n.parent && held(p))) l.g.setAttribute("class", "dim");
+    svg.append(l.g);
+    return l;
+  });
+  const under = (p) => p.el.matches(".frame, .vacant");
+  world.replaceChildren(...pieces.filter(under).map((p) => p.el), svg, ...pieces.filter((p) => !under(p)).map((p) => p.el));
   if (active) world.querySelector(`[data-node="${CSS.escape(active)}"]`)?.focus({ preventScroll: true });
   if ((!touched && !selected) || !drawn) fit(drawn);
   drawn = true;
@@ -225,7 +260,7 @@ function bin(key, text, style = {}) {
 function card(s, x, y, dim, selected) {
   const st = statusOf(s.status, s.level);
   return h("a", { className: `node ${st.tone}${dim ? " dim" : ""}${selected ? " selected" : ""}${s.visiting ? " visiting" : ""}${machineOf(s.session_id).up ? "" : " away"}`, href: sessionUrl(s.session_id), "data-node": s.session_id, "data-key": "session:" + s.session_id, "data-tint": s.color, title: sessionTip(s, label(s)),
-    "aria-label": [`${st.label}: ${label(s)}`, name(keysOf(s).project), agentName(s), where(s.session_id)].filter(Boolean).join(", "), style: { left: x + "px", top: y + "px", width: W + "px", height: H + "px" } },
+    "aria-label": [`${st.label}: ${label(s)}`, name(keysOf(s).project), agentName(s), where(s.session_id), s.parent && places.has("session:" + s.parent) && "started by another agent"].filter(Boolean).join(", "), style: { left: x + "px", top: y + "px", width: W + "px", height: H + "px" } },
     h("div", { className: "node-title" }, label(s)), machineMark(s.session_id),
     h("div", { className: "node-foot" }, h("span", { className: "chip " + st.tone, title: st.hint }, icon(st.icon), st.label), h("span", { className: "dim foot-end" }, s.visiting && h("span", { className: "pin", title: "Hidden, closed or inactive: it is only here while it is open. Pin it in its panel to keep it here" }, icon("hide")), s.pinned && h("span", { className: "pin", title: "Pinned: it stays on the canvas, whatever its age. Change that in its panel" }, icon("pin")), agentMark(s), ago(s.since))));
 }
@@ -245,7 +280,7 @@ const room = () => {
 };
 /** The map's width once the panels beside it have finished moving, so that the map can move along with them. */
 function widthAtRest() {
-  const moving = document.getAnimations().filter((a) => a instanceof CSSTransition && a.effect.target.matches("#panel, #queue, #side"));
+  const moving = document.getAnimations().filter((a) => a instanceof CSSTransition && a.effect.target.matches("#panel, #queue, #machines, #side"));
   const times = moving.map((a) => a.currentTime);
   for (const a of moving) a.currentTime = a.effect.getComputedTiming().endTime - 0.01;
   const width = root.clientWidth;
@@ -384,7 +419,9 @@ function carry(e) {
     [dx, dy] = [x - start.x, y - start.y];
   }
   grip.at = { x: start.x + dx, y: start.y + dy };
+  grip.by = [dx, dy];
   for (const p of mine) p.el.style.transform = `translate(${dx}px, ${dy}px)`;
+  for (const l of links) l.draw();
 }
 
 async function release(drop) {
@@ -403,6 +440,7 @@ async function release(drop) {
   }
   if (done) return;
   for (const p of pieces) { p.el.classList.remove("lifted"); p.el.style.transform = ""; }
+  for (const l of links) l.draw();
 }
 /** Where a card goes on the map when it is dropped from outside, with the pointer in its middle. */
 export const spotAt = (e) => { const p = toWorld(e); return { x: p.x - W / 2, y: p.y - H / 2 }; };

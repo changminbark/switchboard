@@ -2,6 +2,7 @@
 use crate::{archive, changes};
 use crate::event::{Actor, Category, Event, Kind, Level};
 use crate::layout::{Key, Layout, PINNED, Place, Show};
+use crate::link::copy::{Off, here_hidden};
 use crate::store::Store;
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
@@ -95,17 +96,28 @@ pub struct Inbox {
 }
 
 pub fn inbox(store: &Store, now: i64) -> Result<Inbox> {
-    build_inbox(store, now, crate::layout::focus(store)?, crate::attention::muted(store)?, false)
+    build_inbox(store, now, crate::layout::focus(store)?, crate::attention::muted(store)?, Scope::Map)
 }
 
-/// Deleted sessions count only with `deleted`, except for critical approvals.
-fn build_inbox(store: &Store, now: i64, focus: Vec<String>, muted: bool, deleted: bool) -> Result<Inbox> {
+/// Which sessions count. Of the others, only the critical approvals do.
+#[derive(Clone, Copy, PartialEq)]
+enum Scope {
+    /// Not the deleted ones, or those of hidden machines. Nothing at all of a disconnected machine.
+    Map,
+    /// Those of hidden machines too.
+    Machines,
+    /// All, for when I look at one of them.
+    All,
+}
+
+fn build_inbox(store: &Store, now: i64, focus: Vec<String>, muted: bool, scope: Scope) -> Result<Inbox> {
     let mut q = store.db.prepare_cached("SELECT session_id, MAX(ts) FROM events WHERE ts > ? GROUP BY session_id")?;
     let sessions: Vec<(String, i64)> = q.query_map([now - INBOX_DAYS * DAY], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
     let mut q = store.db.prepare_cached("SELECT event_id FROM cleared")?;
     let cleared: HashSet<i64> = q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
 
     let layout = Layout::load(store)?;
+    let off = Off::load(store)?;
 
     let mut open: HashMap<String, Vec<(&'static str, Event)>> = HashMap::new();
     for r in store.open_requests(None)? {
@@ -115,6 +127,14 @@ fn build_inbox(store: &Store, now: i64, focus: Vec<String>, muted: bool, deleted
     let mut items = vec![];
     let mut working = 0;
     for (session, last_seen) in sessions {
+        if scope != Scope::All && off.gone(&session) {
+            continue;
+        }
+        let hidden = match scope {
+            Scope::Map => layout.trashed(&session) || off.hidden(&session),
+            Scope::Machines => layout.trashed(&session),
+            Scope::All => false,
+        };
         let mut found = open.remove(&session).unwrap_or_default();
         let state = store.db.query_row(
             "SELECT id FROM events WHERE session_id = ? AND agent_id IS NULL AND kind IN ('prompt', 'turn_end', 'interrupted') ORDER BY ts DESC, id DESC LIMIT 1",
@@ -125,11 +145,10 @@ fn build_inbox(store: &Store, now: i64, focus: Vec<String>, muted: bool, deleted
             match e.kind {
                 Kind::TurnEnd if e.detail_str("outcome") == Some("failed") => found.push(("failure", e)),
                 Kind::TurnEnd => found.push(("finished", e)),
-                Kind::Prompt if found.is_empty() && now - last_seen < QUIET_AFTER && !ended(store, &session)? && !layout.trashed(&session) => working += 1,
+                Kind::Prompt if found.is_empty() && now - last_seen < QUIET_AFTER && !ended(store, &session)? && !layout.trashed(&session) && !off.hidden(&session) => working += 1,
                 _ => {}
             }
         }
-        let hidden = !deleted && layout.trashed(&session);
         found.retain(|(kind, e)| !cleared.contains(&e.id) && (!hidden || (*kind == "approval" && e.risk.level == Level::Critical)));
         if found.is_empty() {
             continue;
@@ -219,17 +238,25 @@ pub struct SessionRow {
     pub ended: bool,
 }
 
-/// The latest sessions, any the user put on the map, and `open` whatever its age. Not those in the trash.
+/// The latest sessions, any the user put on the map, and `open` whatever its age. Not those in the trash, or on a machine
+/// that is off the map.
 pub fn sessions(store: &Store, open: Option<&str>) -> Result<Vec<SessionRow>> {
+    sessions_in(store, open, Scope::Map)
+}
+
+fn sessions_in(store: &Store, open: Option<&str>, scope: Scope) -> Result<Vec<SessionRow>> {
     let mut q = store.db.prepare_cached(
         "SELECT session_id, harness, MAX(ts), (SELECT project FROM events p WHERE p.session_id = e.session_id ORDER BY ts DESC, id DESC LIMIT 1),
          (SELECT COALESCE(shown_until, 0) FROM sessions s WHERE s.session_id = e.session_id) AS shown
          FROM events e WHERE session_id NOT IN (SELECT session_id FROM sessions WHERE trash_id IS NOT NULL)
-         GROUP BY session_id ORDER BY session_id IS ?1 DESC, COALESCE(shown, 0) DESC, MAX(ts) DESC LIMIT 200",
+         GROUP BY session_id HAVING session_id IS ?1 OR NOT (
+           EXISTS (SELECT 1 FROM machines m WHERE (NOT m.connect OR m.hidden AND NOT ?2) AND e.session_id >= 'm' || m.id || '.' AND e.session_id < 'm' || m.id || '/')
+           OR (?3 AND e.session_id NOT GLOB 'm[0-9]*.*'))
+         ORDER BY session_id IS ?1 DESC, COALESCE(shown, 0) DESC, MAX(ts) DESC LIMIT 200",
     )?;
     type Found = (String, String, i64, Option<String>, Option<i64>);
     let rows: Vec<Found> =
-        q.query_map([open], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<_>>()?;
+        q.query_map(params![open, scope == Scope::Machines, scope == Scope::Map && here_hidden(store)?], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<_>>()?;
     let layout = Layout::load(store)?;
     rows.into_iter()
         .map(|(session_id, harness, last_seen, folder, shown)| {
@@ -269,6 +296,8 @@ pub struct Node {
     pub since: i64,
     pub started: i64,
     pub agents: Vec<AgentNode>,
+    /// The session of the agent that started it.
+    pub parent: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -299,16 +328,30 @@ fn shown(store: &Store, session: &str) -> Result<Show> {
 /// Sessions worth drawing: those that need the user, were active in the last day or were put there, except the
 /// ones the user hid. `all` adds the rest, and `open` is the one the user is looking at, which is always drawn.
 pub fn overview(store: &Store, now: i64, all: bool, open: Option<&str>) -> Result<Vec<Node>> {
+    draw(store, now, all, open, Scope::Map)
+}
+
+/// The sessions that run now, those of hidden machines included.
+pub fn everywhere(store: &Store, now: i64) -> Result<Vec<Node>> {
+    let mut all = draw(store, now, true, None, Scope::Machines)?;
+    let needs = ["approval", "question", "failure", "finished"];
+    all.retain(|n| needs.contains(&n.status) || n.status != "ended" && now - n.since < DAY);
+    Ok(all)
+}
+
+fn draw(store: &Store, now: i64, all: bool, open: Option<&str>, scope: Scope) -> Result<Vec<Node>> {
     let mut needs: HashMap<String, InboxItem> = HashMap::new();
-    for i in build_inbox(store, now, vec![], false, false)?.items {
+    for i in build_inbox(store, now, vec![], false, scope)?.items {
         // Items are sorted with critical ones first, so the first one per session is the one to show.
         needs.entry(i.event["session_id"].as_str().unwrap_or_default().to_owned()).or_insert(i);
     }
     let mut out = vec![];
-    for s in sessions(store, open)? {
+    let off = Off::load(store)?;
+    for s in sessions_in(store, open, scope)? {
         let need = needs.remove(&s.session_id);
         let old = need.is_none() && s.shown_until <= now && (s.ended || now - s.last_seen > DAY);
-        let visiting = !all && (old || hidden(store, &s.session_id)?);
+        let away = scope == Scope::Map && (off.gone(&s.session_id) || off.hidden(&s.session_id));
+        let visiting = away || !all && (old || hidden(store, &s.session_id)?);
         if visiting && open != Some(&s.session_id) {
             continue;
         }
@@ -318,7 +361,8 @@ pub fn overview(store: &Store, now: i64, all: bool, open: Option<&str>) -> Resul
             None => (phase(store, &s.session_id, s.last_seen, now)?, None, s.last_seen),
         };
         let agents = agents(store, &s.session_id)?;
-        out.push(Node { visiting, pinned: s.shown_until == PINNED, status, level, since, started, agents, session_id: s.session_id, folder: s.folder, cwd: s.cwd, place: s.place, name: s.name, color: s.color, at: s.at, harness: s.harness, goal: s.goal });
+        let parent = store.db.query_row("SELECT parent FROM sessions WHERE session_id = ?", [&s.session_id], |r| r.get(0)).optional()?.flatten();
+        out.push(Node { visiting, pinned: s.shown_until == PINNED, status, level, since, started, agents, parent, session_id: s.session_id, folder: s.folder, cwd: s.cwd, place: s.place, name: s.name, color: s.color, at: s.at, harness: s.harness, goal: s.goal });
     }
     // Oldest first and never by urgency, so a card keeps its place while its state changes.
     out.sort_by(|a, b| (a.started, &a.session_id).cmp(&(b.started, &b.session_id)));
@@ -485,7 +529,7 @@ pub fn card(store: &Store, session: &str, now: i64) -> Result<Option<Card>> {
         .collect();
 
     // A card shows its needs whatever the focus is.
-    let needs: Vec<InboxItem> = build_inbox(store, now, vec![], false, true)?.items.into_iter().filter(|i| i.event["session_id"] == session).collect();
+    let needs: Vec<InboxItem> = build_inbox(store, now, vec![], false, Scope::All)?.items.into_iter().filter(|i| i.event["session_id"] == session).collect();
     let status = match needs.first() {
         Some(n) => n.kind,
         None => phase(store, session, last.ts, now)?,

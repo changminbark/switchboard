@@ -6,6 +6,7 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
+use tungstenite::{Message, WebSocket};
 
 pub const SB: &str = env!("CARGO_BIN_EXE_sb");
 
@@ -166,4 +167,48 @@ impl Drop for Held {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// A tmux server of the test's own.
+pub struct Tmux(pub String);
+
+impl Tmux {
+    pub fn run(&self, args: &[&str]) -> String {
+        let out = Command::new("tmux").args(["-u", "-f", "/dev/null", "-S", &self.0]).args(args).env_remove("TMUX").output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+}
+
+impl Drop for Tmux {
+    fn drop(&mut self) {
+        self.run(&["kill-server"]); // only the one on this test's own socket
+    }
+}
+
+pub type Page = WebSocket<TcpStream>;
+
+/// Opens a session's terminal as the page does.
+pub fn terminal(d: &Daemon, session: &str, token: &str) -> Option<Page> {
+    let s = TcpStream::connect(("127.0.0.1", d.port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let host = format!("127.0.0.1:{}", d.port);
+    let request = tungstenite::http::Request::get(format!("ws://{host}/api/v1/sessions/{session}/terminal?cols=70&rows=20"))
+        .header("Host", &host).header("Connection", "Upgrade").header("Upgrade", "websocket").header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", tungstenite::handshake::client::generate_key())
+        .header("Sec-WebSocket-Protocol", format!("switchboard, token.{token}"));
+    tungstenite::client(request.body(()).unwrap(), s).ok().map(|(ws, _)| ws)
+}
+
+/// Reads until the page was sent something that fits. Returns all text and screen output until then.
+pub fn read(ws: &mut Page, ok: impl Fn(&str) -> bool) -> String {
+    let mut all = String::new();
+    while !ok(&all) {
+        match ws.read() {
+            Ok(Message::Text(t)) => all += &t,
+            Ok(Message::Binary(b)) => all += &String::from_utf8_lossy(&b),
+            Ok(_) => {}
+            Err(e) => panic!("{e}: {all:?}"),
+        }
+    }
+    all
 }

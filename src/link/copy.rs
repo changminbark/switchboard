@@ -1,12 +1,14 @@
 //! Copies what happened on another machine into this database. Everything in it is the machine's word, so its ids get the
 //! machine's prefix, and it can only ever add to its own sessions.
 use super::{Review, Row, prefix, split};
+use crate::choices::{self, Choice, What};
 use crate::event::{Actor, Event, Kind, Level};
 use crate::store::Store;
-use crate::{attention, layout, redact, trash};
+use crate::{attention, layout, redact, spawns, terminal, trash};
 use anyhow::{Context, Result};
 use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
+use std::collections::HashSet;
 
 /// A machine that this one copies from, or did.
 #[derive(Debug, Clone, PartialEq)]
@@ -22,12 +24,43 @@ pub struct Machine {
     pub connect: bool,
     /// When it was last heard from.
     pub seen: Option<i64>,
+    /// I do not want its sessions on the map.
+    pub hidden: bool,
+    /// I disconnected it, but may want it back.
+    pub paused: bool,
 }
 
 pub fn machines(store: &Store) -> Result<Vec<Machine>> {
-    let mut q = store.db.prepare_cached("SELECT id, ssh, host_id, feed, copied, connect, seen FROM machines ORDER BY id")?;
-    let row = |r: &rusqlite::Row| Ok(Machine { id: r.get(0)?, ssh: r.get(1)?, host_id: r.get(2)?, feed: r.get(3)?, copied: r.get(4)?, connect: r.get(5)?, seen: r.get(6)? });
+    let mut q = store.db.prepare_cached("SELECT id, ssh, host_id, feed, copied, connect, seen, hidden, paused FROM machines ORDER BY id")?;
+    let row = |r: &rusqlite::Row| Ok(Machine { id: r.get(0)?, ssh: r.get(1)?, host_id: r.get(2)?, feed: r.get(3)?, copied: r.get(4)?, connect: r.get(5)?, seen: r.get(6)?, hidden: r.get(7)?, paused: r.get(8)? });
     Ok(q.query_map([], row)?.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Whose sessions are off the map. None stands for this machine.
+pub struct Off {
+    /// Disconnected or removed, so nothing of them is shown.
+    gone: HashSet<Option<i64>>,
+    /// Hidden. Their critical approvals still reach the queue.
+    hidden: HashSet<Option<i64>>,
+}
+
+impl Off {
+    pub fn load(store: &Store) -> Result<Off> {
+        let all = machines(store)?;
+        let hidden = all.iter().filter(|m| m.hidden).map(|m| Some(m.id)).chain(here_hidden(store)?.then_some(None));
+        Ok(Off { gone: all.iter().filter(|m| !m.connect).map(|m| Some(m.id)).collect(), hidden: hidden.collect() })
+    }
+    pub fn gone(&self, session: &str) -> bool {
+        self.gone.contains(&split(session).0)
+    }
+    pub fn hidden(&self, session: &str) -> bool {
+        self.hidden.contains(&split(session).0)
+    }
+}
+
+/// Whether I took this machine's own sessions off the map.
+pub fn here_hidden(store: &Store) -> Result<bool> {
+    Ok(store.setting("hide_here")?.as_deref() == Some("1"))
 }
 
 /// Finds out which machine answered, and returns it with how far it was copied. `ssh` is the name I gave it. It may have
@@ -58,8 +91,9 @@ pub fn identify(store: &Store, ssh: &str, host: &str, feed: &str, last: i64) -> 
             // A name that was never connected leaves nothing behind.
             store.exec("DELETE FROM machines WHERE id = ? AND host_id IS NULL", &[&named.id])?;
             store.exec("UPDATE machines SET connect = 0 WHERE id = ?", &[&named.id])?;
+            store.exec("UPDATE machines SET hidden = ?2 WHERE id = ?1", &[&id, &named.hidden])?;
         }
-        store.exec("UPDATE machines SET ssh = ?2, host_id = ?3, feed = ?4, connect = 1 WHERE id = ?1", &[&id, &ssh, &host, &feed])?;
+        store.exec("UPDATE machines SET ssh = ?2, host_id = ?3, feed = ?4, connect = 1, paused = 0 WHERE id = ?1", &[&id, &ssh, &host, &feed])?;
         // Stands in for the raw payloads, which stay there. Every event must have one.
         if store.db.query_row("SELECT raw IS NULL FROM machines WHERE id = ?", [id], |r| r.get(0))? {
             let raw = store.add_raw(0, "", "null")?;
@@ -69,19 +103,55 @@ pub fn identify(store: &Store, ssh: &str, host: &str, feed: &str, last: i64) -> 
     })
 }
 
+/// What the caller has to do about copied rows.
+#[derive(Debug, Default, PartialEq)]
+pub struct Copied {
+    /// New critical requests.
+    pub critical: Vec<i64>,
+    /// I saved a session to the Archive there.
+    pub saved: bool,
+}
+
 /// Copies rows, and how far they go, in one step. So after a crash or a lost connection, each is copied exactly once.
-/// Returns the critical requests among them.
-pub fn rows(store: &Store, machine: &Machine, rows: Vec<Value>, upto: i64, now: i64) -> Result<Vec<i64>> {
+pub fn rows(store: &Store, machine: &Machine, rows: Vec<Value>, upto: i64, now: i64) -> Result<Copied> {
     store.atomic(|| {
         let raw: i64 = store.db.query_row("SELECT raw FROM machines WHERE id = ?", [machine.id], |r| r.get(0))?;
         let to = Copy { store, machine, prefix: prefix(machine.id), raw, now };
-        let mut critical = vec![];
+        let (mut out, mut join) = (Copied::default(), false);
         for row in rows {
-            critical.extend(to.row(serde_json::from_value(row).context("it sent something unknown")?)?);
+            let row = serde_json::from_value(row).context("it sent something unknown")?;
+            join |= matches!(row, Row::Session { .. } | Row::Spawn(_));
+            out.saved |= matches!(row, Row::Choice(Choice { what: What::Archive, yes: true, .. }));
+            out.critical.extend(to.row(row)?);
+        }
+        if join {
+            spawns::join(store, now)?;
         }
         store.exec("UPDATE machines SET copied = MAX(copied, ?2), seen = ?3 WHERE id = ?1", &[&machine.id, &upto, &now])?;
-        Ok(critical)
+        Ok(out)
     })
+}
+
+/// What I did with its sessions, with the ids they have there.
+pub(super) fn choices(store: &Store, machine: i64) -> Result<Vec<Choice>> {
+    let all = choices::between(store, &prefix(machine), &format!("m{machine}/"))?;
+    Ok(all.into_iter().map(|c| Choice { session: split(&c.session).1.into(), ..c }).collect())
+}
+
+/// Its sessions that I saved to the Archive there, and that are not in the one here yet.
+pub(super) fn to_save(store: &Store, machine: i64) -> Result<Vec<String>> {
+    let mut out = vec![];
+    for c in choices(store, machine)?.into_iter().filter(|c| c.what == What::Archive && c.yes) {
+        if crate::archive::of_session(store, &format!("{}{}", prefix(machine), c.session))?.is_none() {
+            out.push(c.session);
+        }
+    }
+    Ok(out)
+}
+
+/// The requests here that were copied from these.
+pub(super) fn locals(store: &Store, machine: i64, ids: &[i64]) -> Result<Vec<i64>> {
+    ids.iter().filter_map(|id| local(store, &format!("{}{id}", prefix(machine))).transpose()).collect()
 }
 
 /// The event here that was copied from one there.
@@ -127,7 +197,9 @@ impl Copy<'_> {
             Row::Stated { call, body } => {
                 store.exec("INSERT INTO stated VALUES (?1, ?2) ON CONFLICT(tool_call_id) DO UPDATE SET body = ?2", &[&self.own(&call), &redact::text(&body)])?;
             }
-            Row::Session { session, used, window, reviewed } => {
+            Row::Session { session, used, window, reviewed, pane } => {
+                let pane = terminal::from_message(pane).map(|p| serde_json::to_string(&p)).transpose()?;
+                store.set_session(&self.own(&session), "pane_there", pane)?;
                 store.set_session(&self.own(&session), "context_used", used)?;
                 store.set_session(&self.own(&session), "context_window", window)?;
                 if let Some(ts) = reviewed {
@@ -140,6 +212,11 @@ impl Copy<'_> {
                     store.exec("INSERT OR IGNORE INTO cleared VALUES (?, ?)", &[&e.id, &ts.min(self.now).max(e.ts)])?;
                 }
             }
+            Row::Choice(c) => {
+                choices::take(store, &Choice { session: self.own(&c.session), ..c }, self.now)?;
+            }
+            // It may name any machine, but that only draws a line and can sort a session that has no project.
+            Row::Spawn(s) => spawns::add(store, &spawns::Spawn { parent: self.own(&s.parent), ..s })?,
             Row::Risk { event, risk } => {
                 let Some(e) = local(store, &self.own(&event.to_string()))?.map(|id| store.event(id)).transpose()?.flatten() else { return Ok(None) };
                 store.exec("INSERT INTO rechecked VALUES (?1, ?2) ON CONFLICT(event_id) DO UPDATE SET risk = ?2", &[&e.id, &serde_json::to_string(&risk)?])?;
@@ -178,7 +255,10 @@ impl Copy<'_> {
         }
         // From here on as for an event of this machine (`ingest`).
         if e.kind == Kind::Prompt && e.actor == Actor::User {
-            trash::take_out(store, &session, ts)?;
+            // Unless I deleted it after that, while the link was down.
+            if trash::deleted_at(store, &session)?.is_none_or(|deleted| deleted < ts) {
+                trash::take_out(store, &session, ts)?;
+            }
         } else if e.kind != Kind::SessionEnd {
             trash::wake(store, &session, ts)?;
         }
@@ -223,7 +303,7 @@ mod tests {
             json!({"reviewed": {"event": 4, "ts": 3000}}),
             json!({"reviewed": {"event": 2, "ts": 3000}}),
         ], 9, 5000).unwrap();
-        assert!(got.is_empty());
+        assert!(got.critical.is_empty());
         assert_eq!(format!("{:?}", s.session("a").unwrap()), before);
         assert_eq!(s.open_requests(Some("a")).unwrap().len(), 1, "its own request is still open");
         assert_eq!(s.db.query_row("SELECT COUNT(*) FROM cleared", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
@@ -238,8 +318,8 @@ mod tests {
     fn copying_again_adds_nothing_and_failing_changes_nothing() {
         let (s, m) = hub();
         let some = || vec![there(7, "prompt", json!({"actor": "user"})), there(9, "approval_requested", json!({"risk": {"level": "critical", "rules": []}})), there(12, "tool_end", json!({"ref_id": 9}))];
-        assert_eq!(rows(&s, &m, some(), 20, 5000).unwrap().len(), 1);
-        assert_eq!(rows(&s, &m, some(), 20, 5000).unwrap().len(), 0);
+        assert_eq!(rows(&s, &m, some(), 20, 5000).unwrap().critical.len(), 1);
+        assert_eq!(rows(&s, &m, some(), 20, 5000).unwrap().critical.len(), 0);
         let all = s.session("m1.a").unwrap();
         assert_eq!((all.len(), all[2].ref_id), (3, Some(all[1].id)));
         // The second row is broken, so the first is not kept either, and the next try starts from the same place.

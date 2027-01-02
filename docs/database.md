@@ -52,7 +52,7 @@ The main columns of `events`:
 
 | Table | One row is | Worth knowing |
 |---|---|---|
-| `sessions` | One session's place and your changes to it: project or group, name, color, note, whether it is pinned, hidden or in the Trash | `hidden_at` is when it was hidden, and `shown_until` is how long it stays on the canvas: the largest possible number if it is pinned. Without a project or group it is unsorted, and `x` and `y` are its place on the canvas. `folder` is the repository it was started in. `pane` is its tmux or herdr pane, as JSON. `reviewed` is when you last answered or prompted it from the page. `context_used` and `context_window` are in tokens. `last_looked` is no longer used |
+| `sessions` | One session's place and your changes to it: project or group, name, color, note, whether it is pinned, hidden or in the Trash | `hidden_at` is when it was hidden, and `shown_until` is how long it stays on the canvas: the largest possible number if it is pinned. Without a project or group it is unsorted, and `x` and `y` are its place on the canvas. `folder` is the repository it was started in. `pane` is its tmux or herdr pane, as JSON, and `pane_there` the same on another machine. `parent` is the session of the agent that started it. `reviewed` is when you last answered or prompted it from the page. `context_used` and `context_window` are in tokens. `last_looked` is no longer used |
 | `projects` | A project: name, description, color, place on the canvas | `kept` marks one that stays while it is empty. `path` is no longer used |
 | `folders` | A folder, and the project that new sessions in it join | One project per folder. A folder without a row has none |
 | `session_groups` | A group inside a project | |
@@ -66,12 +66,14 @@ The main columns of `events`:
 
 | Table | One row is | Worth knowing |
 |---|---|---|
-| `machines` | A machine you added, now or earlier (`connect` is 0 after you remove it) | `copied` is how far its `feed` was copied, `seen` is when it was last heard from. A machine whose database was deleted or put back from a backup gets a new row, so that nothing is skipped |
-| `feed` | One row that another machine copies from here | `seq` only ever grows. Triggers add a row for each new event, text, stated reason, context size, changed risk or review, and replace it when that changes |
+| `machines` | A machine you added, now or earlier (`connect` is 0 after you disconnect or remove it, and `paused` is 1 if it is still in the panel) | `copied` is how far its `feed` was copied, `seen` is when it was last heard from. A machine whose database was deleted or put back from a backup gets a new row, so that nothing is skipped |
+| `feed` | One row that another machine copies from here | `seq` only ever grows. Triggers add a row for each new event, text, stated reason, context size, pane, changed risk, review, `choices` or `spawns`, and replace it when that changes |
+| `choices` | Your latest decision to delete or restore a session (`what` is `trash`), or to save it or take it out (`archive`) | The later `ts` wins between two machines. The automatic cleanup adds none |
+| `spawns` | An agent that another one started with `herdr agent start` | `label` and `target` are the machine's name in herdr and its SSH name, both empty for the same machine. `child` is the session that was found for it |
 
 What is copied from machine 1 gets the prefix `m1.`: its sessions and tool calls (`m1.4f3c…`), its folders (`m1./home/me/shop`) and `origin` (`m1.4711`). `origin` is unique, so an event cannot be copied twice. Each batch is saved in one transaction with `copied`, so after a lost connection the next one goes on from there.
 
-Raw payloads stay on their machine: `raw_ref` of a copied event leads to one empty row per machine. Versions of text files are copied when you first look at them. `settings.feed` is a random id that tells one database from another.
+Raw payloads stay on their machine: `raw_ref` of a copied event leads to one empty row per machine. Versions of text files are copied when you first look at them. `machines.hidden`, and `settings.hide_here` for this machine, keep sessions off the map. `settings.feed` is a random id that tells one database from another.
 
 ## How data leaves
 

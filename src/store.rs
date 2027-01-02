@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Row, ToSql, params};
 use std::path::Path;
 
 /// Each entry upgrades the database by one version. Never edit one that has shipped; add another.
-const MIGRATIONS: [&str; 16] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16];
+const MIGRATIONS: [&str; 17] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17];
 
 const V1: &str = "
 CREATE TABLE raw (
@@ -206,6 +206,40 @@ CREATE TRIGGER feed_session_reviewed AFTER UPDATE ON sessions WHEN NEW.reviewed 
   DELETE FROM feed WHERE kind = 'session' AND row = NEW.rowid; INSERT INTO feed (kind, row) VALUES ('session', NEW.rowid); END;
 ";
 
+/// Deleting, restoring and archiving count on every machine (`choices`). `machines.hidden` keeps its sessions off the map,
+/// and `paused` marks one that I disconnected but that stays in the panel. `sessions.pane_there` is the pane on another
+/// machine, kept apart from `pane` so that it can never be taken for one here. `spawns` are agents that an agent started
+/// through herdr, and `sessions.parent` is the session that started this one.
+const V17: &str = "
+ALTER TABLE machines ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE machines ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sessions ADD COLUMN pane_there TEXT;
+ALTER TABLE sessions ADD COLUMN parent TEXT;
+CREATE TABLE choices (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, what TEXT NOT NULL, yes INTEGER NOT NULL, ts INTEGER NOT NULL,
+  UNIQUE (session_id, what)
+);
+CREATE TABLE spawns (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, parent TEXT NOT NULL, label TEXT NOT NULL, target TEXT NOT NULL, session TEXT NOT NULL,
+  pane TEXT NOT NULL, harness TEXT NOT NULL, ts INTEGER NOT NULL, child TEXT, UNIQUE (parent, ts, label, pane)
+);
+INSERT INTO choices (session_id, what, yes, ts) SELECT s.session_id, 'trash', 1, t.ts FROM sessions s JOIN trash t ON t.id = s.trash_id WHERE NOT t.auto;
+INSERT INTO feed (kind, row) SELECT 'choice', id FROM choices ORDER BY id;
+INSERT OR REPLACE INTO feed (kind, row) SELECT 'session', rowid FROM sessions WHERE pane IS NOT NULL;
+CREATE TRIGGER feed_choice AFTER INSERT ON choices BEGIN
+  DELETE FROM feed WHERE kind = 'choice' AND row = NEW.id; INSERT INTO feed (kind, row) VALUES ('choice', NEW.id); END;
+CREATE TRIGGER feed_choice_again AFTER UPDATE ON choices BEGIN
+  DELETE FROM feed WHERE kind = 'choice' AND row = NEW.id; INSERT INTO feed (kind, row) VALUES ('choice', NEW.id); END;
+CREATE TRIGGER feed_spawn AFTER INSERT ON spawns BEGIN
+  DELETE FROM feed WHERE kind = 'spawn' AND row = NEW.id; INSERT INTO feed (kind, row) VALUES ('spawn', NEW.id); END;
+CREATE TRIGGER feed_spawn_target AFTER UPDATE ON spawns WHEN NEW.target IS NOT OLD.target BEGIN
+  DELETE FROM feed WHERE kind = 'spawn' AND row = NEW.id; INSERT INTO feed (kind, row) VALUES ('spawn', NEW.id); END;
+CREATE TRIGGER feed_session_pane_new AFTER INSERT ON sessions WHEN NEW.pane IS NOT NULL BEGIN
+  DELETE FROM feed WHERE kind = 'session' AND row = NEW.rowid; INSERT INTO feed (kind, row) VALUES ('session', NEW.rowid); END;
+CREATE TRIGGER feed_session_pane AFTER UPDATE ON sessions WHEN NEW.pane IS NOT OLD.pane BEGIN
+  DELETE FROM feed WHERE kind = 'session' AND row = NEW.rowid; INSERT INTO feed (kind, row) VALUES ('session', NEW.rowid); END;
+";
+
 pub struct Store {
     pub db: Connection,
     pub host_id: String,
@@ -313,13 +347,19 @@ impl Store {
         Ok(self.db.prepare_cached("SELECT pane FROM sessions WHERE session_id = ?")?.query_row([session], |r| r.get(0)).optional()?.flatten())
     }
 
-    /// Gives a pane to a session, and takes it from the one that had it.
-    pub fn set_pane(&self, session: &str, pane: &str) -> Result<()> {
-        if self.pane(session)?.as_deref() != Some(pane) {
+    /// The pane of a session on another machine.
+    pub fn pane_there(&self, session: &str) -> Result<Option<String>> {
+        Ok(self.db.prepare_cached("SELECT pane_there FROM sessions WHERE session_id = ?")?.query_row([session], |r| r.get(0)).optional()?.flatten())
+    }
+
+    /// Gives a pane to a session, and takes it from the one that had it. True if that is new.
+    pub fn set_pane(&self, session: &str, pane: &str) -> Result<bool> {
+        let new = self.pane(session)?.as_deref() != Some(pane);
+        if new {
             self.exec("UPDATE sessions SET pane = NULL WHERE pane = ?", &[&pane])?;
             self.set_session(session, "pane", pane)?;
         }
-        Ok(())
+        Ok(new)
     }
 
     pub fn setting(&self, key: &str) -> Result<Option<String>> {

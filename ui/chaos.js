@@ -1,5 +1,5 @@
 // Chaos mode: every session's terminal at once, in tiles, with a tab for each project. Takes the place of the map.
-import { agentMark, api, brief, elsewhere, h, icon, inside, keysOf, label, name, sessionUrl, statusOf, where } from "./base.js";
+import { agentMark, api, brief, h, icon, inside, keysOf, label, name, noTerminal, sessionUrl, statusOf, where } from "./base.js";
 import { words } from "./markdown.js";
 import { answering, asker, asks, controls, what } from "./requests.js";
 import { Live } from "./terminal.js";
@@ -139,7 +139,7 @@ class Pane {
 export function exchange(c, id) {
   const ask = c.latest_ask?.text || c.goal?.text;
   return h("div", { className: "exchange" }, ask && [h("h4", {}, "You"), h("div", {}, words(ask))], c.last_message && [h("h4", {}, "Agent"), h("div", {}, words(c.last_message))],
-    h("p", { className: "dim small" }, c.status === "ended" ? "This session has ended." : elsewhere(id) ? `Its terminal is${elsewhere(id)}.` : "No live terminal. Start the agent in herdr or tmux to type to it here."));
+    h("p", { className: "dim small" }, c.status === "ended" ? "This session has ended." : noTerminal(id)));
 }
 
 const urgency = (i) => (i.level === "critical" ? -1 : ["approval", "question", "failure", "finished"].indexOf(i.kind));

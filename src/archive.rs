@@ -2,6 +2,7 @@
 use crate::adapter::{self, Message};
 use crate::layout::{self, Layout};
 use crate::store::Store;
+use crate::choices::{self, What};
 use crate::{redact, views};
 use anyhow::Result;
 use rusqlite::{OptionalExtension, Row, params};
@@ -151,8 +152,19 @@ pub fn rename(store: &Store, id: i64, name: &str) -> Result<bool> {
     Ok(store.exec("UPDATE archive SET title = ? WHERE id = ? AND NOT deleted", &[&title(name), &id])? > 0)
 }
 
-/// Takes a session out, keeping its contents for 30 days in case that was a mistake. False if it was not there.
+/// Takes a session out because I asked for it (`take_off`). False if it was not there.
 pub fn remove(store: &Store, session: &str, now: i64) -> Result<bool> {
+    store.atomic(|| {
+        let was = take_off(store, session, now)?;
+        if was {
+            choices::choose(store, session, What::Archive, false, now)?;
+        }
+        Ok(was)
+    })
+}
+
+/// Takes a session out, keeping its contents for 30 days in case that was a mistake. False if it was not there.
+pub fn take_off(store: &Store, session: &str, now: i64) -> Result<bool> {
     Ok(store.exec("UPDATE archive SET deleted = 1, removed = ? WHERE session_id = ? AND NOT deleted", &[&now, &session])? > 0)
 }
 
@@ -163,8 +175,14 @@ pub fn put_back(store: &Store, session: &str) -> Result<Option<i64>> {
 }
 
 /// Removes the contents for good. The empty row stays, so automatic saving does not bring the conversation back.
-pub fn delete(store: &Store, id: i64) -> Result<bool> {
-    Ok(store.exec("UPDATE archive SET title = '', body = '[]', deleted = 1 WHERE id = ? AND NOT deleted", &[&id])? > 0)
+pub fn delete(store: &Store, id: i64, now: i64) -> Result<bool> {
+    store.atomic(|| {
+        let session: Option<String> = store.db.query_row("SELECT session_id FROM archive WHERE id = ? AND NOT deleted", [id], |r| r.get(0)).optional()?.flatten();
+        if let Some(s) = session {
+            choices::choose(store, &s, What::Archive, false, now)?;
+        }
+        Ok(store.exec("UPDATE archive SET title = '', body = '[]', deleted = 1 WHERE id = ? AND NOT deleted", &[&id])? > 0)
+    })
 }
 
 #[cfg(test)]
@@ -244,7 +262,7 @@ mod tests {
         let s = Store::memory();
         let m = [said("user", "private words")];
         let id = save(&s, "a", None, &m, true, 1).unwrap().unwrap();
-        assert!(delete(&s, id).unwrap() && !delete(&s, id).unwrap());
+        assert!(delete(&s, id, 2).unwrap() && !delete(&s, id, 2).unwrap());
         assert_eq!(save(&s, "a", None, &m, true, 2).unwrap(), None);
         assert!(list(&s, "").unwrap().is_empty() && get(&s, id).unwrap().is_none());
         let left: String = s.db.query_row("SELECT title || body FROM archive", [], |r| r.get(0)).unwrap();

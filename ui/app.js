@@ -2,6 +2,7 @@ import { UNSORTED, agentMark, ago, api, auth, brief, colorOf, count, description
 import * as canvas from "./canvas.js";
 import * as chaos from "./chaos.js";
 import { dragRows, setSpots } from "./drag.js";
+import * as machines from "./machines.js";
 import * as pages from "./pages.js";
 import * as panel from "./panel.js";
 
@@ -12,6 +13,8 @@ let projects = []; // the ones to show, in order: those with a session, and thos
 let areas = []; // the same, and Unsorted if anything is in it
 let current = null; // the session being looked at
 let queueOpen = localStorage.getItem("queue") === "open"; // the panel on the left
+let machinesOpen = localStorage.getItem("machines") === "open"; // the one on the right
+let fleet = null; // what it shows
 let showAll = false;
 let shownOnly = ""; // the focus the map was last cut down to
 let zoomTo = null; // what to move the map to after the next draw
@@ -20,7 +23,7 @@ let skipped = 0; // how far "next" has moved through the queue
 // ---------- data ----------
 
 async function load(open) {
-  [box, nodes] = await Promise.all([api("/inbox"), api("/overview?" + new URLSearchParams({ all: showAll, ...(open && { open }) }))]);
+  [box, nodes, fleet] = await Promise.all([api("/inbox"), api("/overview?" + new URLSearchParams({ all: showAll, ...(open && { open }) })), machinesOpen && api("/machines")]);
   setNames(box.names);
   setAgents(box.harnesses);
   setMachines(box.machines);
@@ -50,6 +53,7 @@ async function draw(refresh) {
     $("canvas").hidden = wild;
     if (!side.session && !side.place) $("panel").hidden = true; // both before drawing, so the map knows its width
     queue(r);
+    machines.draw(onMap(r), machinesOpen, box.machines, fleet);
     const only = inFront().length > 0 && box.focus_hides; // the map shows nothing else
     const some = only ? nodes.filter((n) => inFocus(box.focus, n) || n.session_id === r.session) : nodes;
     chaos.draw(inFront().length ? nodes.filter((n) => inFocus(box.focus, n)) : nodes, areas, box, r.parts[0] in pages.PAGES);
@@ -368,9 +372,23 @@ const about = (it) => (it.kind === "approval" ? it.event.detail.command || it.ev
 /** The item that the keys act on: the open session's, or the first one that has not been skipped. Nothing if it is not on screen. */
 const picked = (r) => (chaos.on() ? undefined : r.session ? box.items.find((i) => i.event.session_id === r.session) : !r.parts.length || (r.place && getComputedStyle($("queue")).display !== "none") ? box.items[skipped % (box.items.length || 1)] : undefined);
 
+/** In a narrow window there is only room for one of the two panels. */
+const CROWDED = matchMedia("(max-width: 1100px)");
+const uncrowd = () => { if (CROWDED.matches && queueOpen && machinesOpen) openMachines(false); };
+CROWDED.addEventListener("change", uncrowd);
+
+async function openMachines(on) {
+  machinesOpen = on;
+  localStorage.setItem("machines", on ? "open" : "");
+  if (on && queueOpen && CROWDED.matches) return openQueue(false);
+  await draw(true);
+  reveal(route());
+}
+
 async function openQueue(on) {
   queueOpen = on;
   localStorage.setItem("queue", on ? "open" : "");
+  if (on && machinesOpen && CROWDED.matches) return openMachines(false);
   await draw(true);
   reveal(route());
 }
@@ -378,9 +396,10 @@ async function openQueue(on) {
 /** Closes the panels on both sides of the map. */
 function close() {
   const busy = route().parts.length > 0;
-  if (!busy && !queueOpen) return;
-  queueOpen = false;
+  if (!busy && !queueOpen && !machinesOpen) return;
+  queueOpen = machinesOpen = false;
   localStorage.setItem("queue", "");
+  localStorage.setItem("machines", "");
   if (busy) go("#/");
   else draw(true);
 }
@@ -393,7 +412,7 @@ function queue(r) {
   el.hidden = !on || !queueOpen;
   $("queue-box").hidden = !on;
   // One button in one place, over the map while the queue is closed and over the corner of the panel while it is open.
-  const button = h("button", { className: "queue-btn", title: queueOpen ? "Close (q)" : "Open the queue: everything waiting for you, in order (q)", "aria-label": `Queue, ${items.length} waiting for you`, "aria-expanded": String(queueOpen), onclick: () => openQueue(!queueOpen) }, icon("list"), items.length > 0 && h("b", {}, items.length));
+  const button = h("button", { className: "corner-btn", title: queueOpen ? "Close (q)" : "Open the queue: everything waiting for you, in order (q)", "aria-label": `Queue, ${items.length} waiting for you`, "aria-expanded": String(queueOpen), onclick: () => openQueue(!queueOpen) }, icon("list"), items.length > 0 && h("b", {}, items.length));
   const hadFocus = $("queue-box").contains(document.activeElement);
   $("queue-box").replaceChildren(button);
   if (hadFocus) button.focus({ preventScroll: true });
@@ -493,6 +512,7 @@ chaos.setup({ redraw: () => draw(true), toast, active(session) {
 panel.setup({ refresh: () => panel.render(route(), true).then(() => reveal(route())), clear, archive, remove, restore, keep, move, gather, set, toast, nodes: () => nodes, focus: inFront, toggleFocus, redraw: () => draw(true) });
 canvas.setup({ move, place, remove, close });
 dragRows($("side"), { drop: (key, target, e) => move(key, target.to, target.free ? canvas.spotAt(e) : null), text: (key) => { const n = nodes.find((n) => keysOf(n).session === key); return n ? label(n, 40) : name(key); } });
+machines.setup({ toggle: () => openMachines(!machinesOpen), toast, redraw: () => draw(true) });
 pages.setup({ refresh: () => pages.render(route().parts[0], box, true), set, setNotify, allowed, toast, visit, restore, redraw: () => draw(true) });
 
 function notify(head, body, tag, hash) {
@@ -543,6 +563,8 @@ addEventListener("keydown", (e) => {
   if (e.key === "Escape" && r.parts.length) go("#/");
   else if (e.key === "Escape" && canvas.isEditing()) arrange(false);
   else if (e.key === "Escape" && queueOpen) openQueue(false);
+  else if (e.key === "Escape" && machinesOpen) openMachines(false);
+  else if (e.key === "m" && onMap(r)) openMachines(!machinesOpen);
   else if (e.key === "q" && onMap(r) && areas.length) openQueue(!queueOpen);
   else if (e.key === "s" && !NARROW.matches) collapse(!slim());
   else if (e.key === "t" && r.session) go(sessionUrl(r.session, r.view === "timeline" ? "" : "timeline"));

@@ -1,16 +1,22 @@
 //! The hub's side of a link: keeps one SSH connection per machine, and says what is wrong if there is none.
 use super::copy::{self, Machine};
-use super::{Ask, BEAT, Down, Hello, NO_DAEMON, PROTOCOL, SILENCE, Up, line, lines, prefix};
-use crate::daemon::{App, now, rulesets};
+use super::{Ask, BEAT, Down, FromTerminal, Hello, NO_DAEMON, PROTOCOL, SILENCE, ToTerminal, Up, WINDOW, line, lines, prefix};
+use crate::adapter::Answer;
+use crate::daemon::{App, Conversation, now, rulesets};
 use crate::event::SCHEMA_VERSION;
+use crate::requests::Refused;
 use crate::store::Store;
-use crate::terminal::program;
+use crate::terminal::{self, program};
+use crate::{archive, views};
 use anyhow::{Context, Result, bail};
+use axum::extract::ws::{Message, WebSocket};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -71,7 +77,16 @@ pub enum Unanswered {
     No(String),
 }
 
-type Question = (Ask, oneshot::Sender<Result<Value, String>>);
+type Reply = oneshot::Sender<Result<Value, String>>;
+
+/// What the task that holds the connection does for others.
+enum Job {
+    /// And when it was asked.
+    Ask(Ask, Instant, Reply),
+    /// Opens a terminal. What it shows goes to the page through this.
+    Open { id: u64, session: String, cols: u16, rows: u16, page: mpsc::Sender<FromTerminal> },
+    Terminal(u64, ToTerminal),
+}
 
 struct Link {
     state: State,
@@ -80,8 +95,10 @@ struct Link {
     machine: Option<i64>,
     /// How far its clock is ahead, in milliseconds.
     ahead: i64,
-    asks: Option<mpsc::Sender<Question>>,
-    /// Tells it that I changed the rules or reviewed something.
+    jobs: Option<mpsc::Sender<Job>>,
+    /// The requests there that I can answer, with the ids they have there.
+    answerable: Vec<i64>,
+    /// Tells it that I decided something that counts there too.
     decided: Arc<tokio::sync::Notify>,
     task: AbortHandle,
 }
@@ -101,11 +118,15 @@ impl Links {
         }
     }
 
-    fn up(&self, machine: i64) -> bool {
+    fn jobs(&self, machine: i64) -> Option<mpsc::Sender<Job>> {
+        self.all().values().find(|l| l.machine == Some(machine)).and_then(|l| l.jobs.clone())
+    }
+
+    pub fn up(&self, machine: i64) -> bool {
         self.all().values().any(|l| l.machine == Some(machine) && l.state == State::Connected)
     }
 
-    /// Passes on my rules, which apply on every machine, and what I reviewed.
+    /// Passes on my rules, which apply on every machine, and what I reviewed, deleted, restored or archived.
     pub fn decided(&self) {
         for l in self.all().values() {
             l.decided.notify_one();
@@ -114,17 +135,82 @@ impl Links {
 
     /// Gets something that stays on a machine until I look at it.
     pub async fn ask(&self, machine: i64, what: Ask) -> Result<Value, Unanswered> {
-        let asks = self.all().values().find(|l| l.machine == Some(machine)).and_then(|l| l.asks.clone());
-        let Some(asks) = asks else { return Err(Unanswered::Away) };
+        let Some(jobs) = self.jobs(machine) else { return Err(Unanswered::Away) };
         let (send, answer) = oneshot::channel();
         let asked = timeout(ANSWER, async {
-            asks.send((what, send)).await.ok()?;
+            jobs.send(Job::Ask(what, Instant::now(), send)).await.ok()?;
             answer.await.ok()
         });
         match asked.await {
             Ok(Some(Ok(value))) => Ok(value),
             Ok(Some(Err(why))) => Err(Unanswered::No(why)),
             _ => Err(Unanswered::Away),
+        }
+    }
+
+    /// Requests on other machines that I can answer, by their ids here.
+    pub fn answerable(&self, store: &Store) -> Result<Vec<i64>> {
+        let all: Vec<(i64, Vec<i64>)> = self.all().values().filter(|l| l.state == State::Connected).filter_map(|l| Some((l.machine?, l.answerable.clone()))).collect();
+        let mut out = vec![];
+        for (machine, ids) in all {
+            out.extend(copy::locals(store, machine, &ids)?);
+        }
+        Ok(out)
+    }
+
+    /// Gives my answer to the machine where the request waits. Sent once: if the link drops, I answer again or not at all.
+    pub async fn answer(&self, app: &App, machine: i64, event: i64, answer: Answer) -> Result<Result<(), Refused>> {
+        let name = named(&app.store(), machine)?;
+        if !self.up(machine) {
+            return Ok(Err(Refused::Away(format!("{name} is not connected, so this cannot be answered from here. The agent's own prompt is still open there."))));
+        }
+        match self.ask(machine, Ask::Answer { event, at: 0, answer }).await {
+            Ok(said) => Ok(serde_json::from_value(said)?),
+            Err(Unanswered::No(why)) => Ok(Err(Refused::Away(format!("{name} could not use your answer: {why}.")))),
+            Err(Unanswered::Away) => Ok(Err(Refused::Away(format!("The connection to {name} was lost before it confirmed your answer. If the answer arrived, it shows here once {name} is back.")))),
+        }
+    }
+}
+
+/// Connects the page to a terminal on another machine, which does all the checks.
+pub async fn terminal(app: Arc<App>, machine: i64, session: String, cols: u16, rows: u16, mut page: WebSocket) {
+    use terminal::Page;
+    if let Err(why) = relay(&app, machine, session, cols, rows, &mut page).await {
+        let name = named(&app.store(), machine).unwrap_or_default();
+        let _ = Page::send(&mut page, Message::text(json!({"closed": format!("{name} {why}")}).to_string())).await;
+    }
+    page.close().await;
+}
+
+/// Ends with a reason, unless the machine has told the page itself or the page is gone.
+async fn relay(app: &App, machine: i64, session: String, cols: u16, rows: u16, page: &mut WebSocket) -> Result<(), &'static str> {
+    use terminal::Page;
+    const LOST: &str = "is no longer connected.";
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let jobs = app.links.jobs(machine).ok_or("is not connected.")?;
+    let (send, mut shown) = mpsc::channel(WINDOW + 1); // the last one only says that it is over
+    jobs.send(Job::Open { id, session, cols, rows, page: send }).await.map_err(|_| LOST)?;
+    let tell = async |what| jobs.send(Job::Terminal(id, what)).await.map_err(|_| LOST);
+    loop {
+        tokio::select! {
+            what = shown.recv() => {
+                let message = match what.ok_or(LOST)? {
+                    FromTerminal::Screen(screen) => Message::binary(STANDARD.decode(screen).unwrap_or_default()),
+                    FromTerminal::Text(text) => Message::text(text),
+                    FromTerminal::Closed => return Ok(()),
+                };
+                if Page::send(page, message).await.is_err() {
+                    return tell(ToTerminal::Close).await;
+                }
+                tell(ToTerminal::Seen).await?;
+            }
+            message = page.next() => match message {
+                None | Some(Message::Close(_)) => return tell(ToTerminal::Close).await,
+                Some(Message::Binary(keys)) => tell(ToTerminal::Keys(STANDARD.encode(keys))).await?,
+                Some(Message::Text(text)) => tell(ToTerminal::Text(text.to_string())).await?,
+                Some(_) => {}
+            },
         }
     }
 }
@@ -142,7 +228,7 @@ fn connect(app: &Arc<App>, ssh: String) {
     let decided = Arc::new(tokio::sync::Notify::new());
     let mut all = app.links.all(); // until it is in there, its task cannot say anything
     let task = tokio::spawn(keep(app.clone(), ssh.clone(), decided.clone())).abort_handle();
-    let link = Link { state: State::Connecting, why: String::new(), machine: None, ahead: 0, asks: None, decided, task };
+    let link = Link { state: State::Connecting, why: String::new(), machine: None, ahead: 0, jobs: None, answerable: vec![], decided, task };
     if let Some(old) = all.insert(ssh, link) {
         old.task.abort(); // which ends its ssh too
     }
@@ -157,7 +243,7 @@ async fn keep(app: Arc<App>, ssh: String, decided: Arc<tokio::sync::Notify>) {
         let mut lost = None;
         app.links.set(&ssh, |l| {
             lost = l.machine.filter(|_| l.state == State::Connected);
-            (l.state, l.why, l.asks) = (state, why, None);
+            (l.state, l.why, l.jobs, l.answerable) = (state, why, None, vec![]);
         });
         if let Some(machine) = lost {
             if let Err(e) = app.store().exec("UPDATE machines SET seen = ?2 WHERE id = ?1", &[&machine, &now()]) {
@@ -217,13 +303,17 @@ async fn run(app: &Arc<App>, ssh: &str, decided: &tokio::sync::Notify, moved: &m
     };
     to.write_all(&decisions(app, machine.id)?).await?;
     to.write_all(&line(&Down::From(machine.copied))).await?;
-    let (asks, mut asked) = mpsc::channel::<Question>(16);
-    app.links.set(ssh, |l| (l.state, l.why, l.machine, l.ahead, l.asks) = (State::Connected, String::new(), Some(machine.id), hello.now - now(), Some(asks)));
+    let (jobs, mut asked) = mpsc::channel::<Job>(64);
+    app.links.set(ssh, |l| (l.state, l.why, l.machine, l.ahead, l.jobs) = (State::Connected, String::new(), Some(machine.id), hello.now - now(), Some(jobs)));
+    tokio::spawn(save_there(app.clone(), machine.id));
     let _ = app.updates.send(json!({"type": "change", "session_id": null}));
 
-    let mut waiting: HashMap<u64, oneshot::Sender<Result<Value, String>>> = HashMap::new();
+    let mut waiting: HashMap<u64, Reply> = HashMap::new();
+    let mut pages: HashMap<u64, mpsc::Sender<FromTerminal>> = HashMap::new();
     let mut next = 0;
     let mut heard = Instant::now();
+    // What time it last was there, and when I heard that.
+    let mut clock = (hello.now, heard);
     let mut beat = tokio::time::interval(BEAT);
     loop {
         tokio::select! {
@@ -233,7 +323,11 @@ async fn run(app: &Arc<App>, ssh: &str, decided: &tokio::sync::Notify, moved: &m
                 match serde_json::from_slice(&message).map_err(|_| Lost(State::Outdated, "it sent something unknown".into()))? {
                     Up::Rows { rows, upto } => {
                         let (app, machine) = (app.clone(), machine.clone());
-                        tokio::task::spawn_blocking(move || take(&app, &machine, rows, upto)).await??;
+                        let id = machine.id;
+                        let saved = tokio::task::spawn_blocking({ let app = app.clone(); move || take(&app, &machine, rows, upto) }).await??;
+                        if saved {
+                            tokio::spawn(save_there(app, id));
+                        }
                         *moved = true;
                     }
                     Up::Reply { id, value, error } => {
@@ -241,14 +335,48 @@ async fn run(app: &Arc<App>, ssh: &str, decided: &tokio::sync::Notify, moved: &m
                             let _ = answer.send(value.ok_or_else(|| error.unwrap_or_else(|| "its machine has no answer".into())));
                         }
                     }
-                    Up::Hello(_) | Up::Beat => {}
+                    Up::Answerable(ids) => {
+                        app.links.set(ssh, |l| l.answerable = ids);
+                        let _ = app.updates.send(json!({"type": "change", "session_id": null}));
+                    }
+                    Up::Terminal { id, what } => {
+                        let over = matches!(what, FromTerminal::Closed);
+                        // The machine stops in time, so a full one can only mean that it does not keep to the rules.
+                        let gone = pages.get(&id).is_some_and(|p| p.try_send(what).is_err());
+                        if over || gone {
+                            pages.remove(&id);
+                        }
+                        if gone {
+                            to.write_all(&line(&Down::Terminal { id, what: ToTerminal::Close })).await?;
+                        }
+                    }
+                    Up::Beat(now) => clock = (now, heard),
+                    Up::Hello(_) => {}
                 }
             }
-            Some((what, answer)) = asked.recv() => {
-                next += 1;
-                waiting.retain(|_, a| !a.is_closed()); // nobody waits for those any more
-                waiting.insert(next, answer);
-                to.write_all(&line(&Down::Ask { id: next, what })).await?;
+            Some(job) = asked.recv() => {
+                let message = match job {
+                    Job::Ask(mut what, asked, answer) => {
+                        if let Ask::Answer { at, .. } = &mut what {
+                            *at = clock.0 + clock.1.elapsed().as_millis() as i64 - asked.elapsed().as_millis() as i64;
+                        }
+                        next += 1;
+                        waiting.retain(|_, a| !a.is_closed()); // nobody waits for those any more
+                        waiting.insert(next, answer);
+                        Down::Ask { id: next, what }
+                    }
+                    Job::Open { id, session, cols, rows, page } => {
+                        pages.insert(id, page);
+                        Down::Terminal { id, what: ToTerminal::Open { session, cols, rows } }
+                    }
+                    Job::Terminal(id, what) => {
+                        if matches!(what, ToTerminal::Close) {
+                            pages.remove(&id);
+                        }
+                        Down::Terminal { id, what }
+                    }
+                };
+                to.write_all(&line(&message)).await?;
             }
             _ = decided.notified() => to.write_all(&decisions(app, machine.id)?).await?,
             _ = beat.tick() => {
@@ -266,16 +394,36 @@ fn decisions(app: &App, machine: i64) -> Result<Vec<u8>> {
     let store = app.store();
     let mut out = line(&Down::Rules(serde_json::to_value(rulesets(&store)?)?));
     out.extend(line(&Down::Reviewed(copy::reviewed(&store, machine)?)));
+    out.extend(line(&Down::Choices(copy::choices(&store, machine)?)));
     Ok(out)
 }
 
-/// Copies what a machine sent, and tells open pages.
-fn take(app: &App, machine: &Machine, rows: Vec<Value>, upto: i64) -> Result<()> {
+/// Saves the conversations that I saved to the Archive there. They come over the link, so this is tried again with the
+/// next connection if it fails.
+async fn save_there(app: Arc<App>, machine: i64) {
+    let due = |app: &App| copy::to_save(&app.store(), machine).unwrap_or_default();
+    for there in due(&app) {
+        let Ok(sent) = app.links.ask(machine, Ask::Conversation(there.clone())).await else { continue };
+        let messages = archive::received(&sent);
+        if messages.is_empty() || !due(&app).contains(&there) {
+            continue; // nothing to save, or I took it out meanwhile
+        }
+        let a = app.clone();
+        let saved = tokio::task::spawn_blocking(move || a.save(&(prefix(machine) + &there), Conversation { transcript: None, messages }, false));
+        if let Ok(Err(e)) = saved.await {
+            eprintln!("sb: could not save a conversation from another machine: {e:#}");
+        }
+        let _ = app.updates.send(json!({"type": "change", "session_id": null}));
+    }
+}
+
+/// Copies what a machine sent, and tells open pages. True if I saved something to the Archive there.
+fn take(app: &App, machine: &Machine, rows: Vec<Value>, upto: i64) -> Result<bool> {
     let store = app.store();
-    let critical = copy::rows(&store, machine, rows, upto, now())?;
-    app.announce_open(&store, &critical)?;
+    let new = copy::rows(&store, machine, rows, upto, now())?;
+    app.announce_open(&store, &new.critical)?;
     let _ = app.updates.send(json!({"type": "change", "session_id": null}));
-    Ok(())
+    Ok(new.saved)
 }
 
 /// The first message. What a login prints before it is skipped.
@@ -310,7 +458,7 @@ fn reason(code: Option<i32>, said: &str) -> Lost {
 
 /// The last line, which holds the reason. It comes from the other side, so nothing in it may reach the terminal as more than text.
 fn brief(said: &str) -> String {
-    let last = said.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default();
+    let last = said.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default().trim_end_matches('.');
     last.chars().filter(|c| !c.is_control()).take(200).collect()
 }
 
@@ -322,22 +470,48 @@ static HERE: LazyLock<String> = LazyLock::new(|| {
     Some(String::from_utf8_lossy(&out).trim().split('.').next().unwrap_or_default().to_owned()).filter(|n| !n.is_empty()).unwrap_or_else(|| "this machine".into())
 });
 
+pub fn here() -> &'static str {
+    &HERE
+}
+
 /// A machine's name without the user in front.
 fn name(ssh: &str) -> &str {
     ssh.rsplit_once('@').map_or(ssh, |x| x.1)
 }
 
-/// Every machine with sessions on the map, this one first. `key` is what their ids start with.
+/// Every machine that I connected, this one first, and those whose sessions are still kept here. `key` is what the ids of
+/// its sessions start with, if it ever answered. `listed` says whether the panel shows it.
 pub fn shown(app: &App, store: &Store) -> Result<Vec<Value>> {
-    let mut out = vec![json!({"key": "", "name": *HERE, "up": true})];
-    for m in copy::machines(store)?.into_iter().filter(|m| m.host_id.is_some()) {
+    let links = app.links.all();
+    let mut out = vec![json!({"key": "", "ssh": "", "name": *HERE, "up": true, "state": "connected", "listed": true, "hidden": copy::here_hidden(store)?})];
+    for m in copy::machines(store)? {
         // '/' comes right after '.'.
         let (from, to) = (prefix(m.id), format!("m{}/", m.id));
-        if m.connect || store.db.query_row("SELECT EXISTS (SELECT 1 FROM events WHERE session_id >= ? AND session_id < ?)", [&from, &to], |r| r.get(0))? {
-            out.push(json!({"key": from, "name": name(&m.ssh), "up": app.links.up(m.id), "removed": !m.connect, "seen": m.seen}));
+        let kept = || store.db.query_row("SELECT EXISTS (SELECT 1 FROM events WHERE session_id >= ? AND session_id < ?)", [&from, &to], |r| r.get::<_, bool>(0));
+        if !m.connect && !m.paused && !kept()? {
+            continue;
         }
+        let link = links.get(&m.ssh).filter(|_| m.connect);
+        let (state, (about, fix)) = link.map_or(("disconnected", (String::new(), None)), |l| (l.state.as_str(), about(&m, l, now())));
+        let up = link.is_some_and(|l| l.state == State::Connected && l.machine == Some(m.id));
+        out.push(json!({"key": m.host_id.is_some().then_some(from), "ssh": m.ssh, "name": name(&m.ssh), "up": up, "state": state, "about": about, "why": link.map(|l| &l.why), "fix": fix,
+            "listed": m.connect || m.paused, "removed": !m.connect, "hidden": m.hidden, "seen": m.seen}));
     }
     Ok(out)
+}
+
+/// What the panel of machines shows: the machines, and the sessions that run on each.
+pub fn panel(app: &App) -> Result<Value> {
+    let store = app.store();
+    let mut sessions = vec![];
+    for n in views::everywhere(&store, now())? {
+        let pane = store.pane(&n.session_id)?.or(store.pane_there(&n.session_id)?);
+        let mux = pane.as_deref().and_then(terminal::parse).map(|p| p.kind());
+        let mut v = serde_json::to_value(n)?;
+        v["mux"] = json!(mux);
+        sessions.push(v);
+    }
+    Ok(json!({"machines": shown(app, &store)?, "sessions": sessions}))
 }
 
 /// The name of a machine that an id starts with.
@@ -345,11 +519,16 @@ pub fn named(store: &Store, machine: i64) -> Result<String> {
     Ok(copy::machines(store)?.iter().find(|m| m.id == machine).map_or("its machine", |m| name(&m.ssh)).to_owned())
 }
 
+/// What I can do with a machine. Its SSH name says which one, and no name stands for this one.
 #[derive(Deserialize)]
 #[serde(tag = "do", content = "name", rename_all = "snake_case")]
 enum Order {
     Add(String),
+    /// Disconnect it, but keep it in the panel.
+    Pause(String),
     Remove(String),
+    Hide(String),
+    Show(String),
     List,
 }
 
@@ -370,17 +549,7 @@ fn valid(ssh: &str) -> bool {
 async fn obey(app: &Arc<App>, order: Value) -> Result<String> {
     match serde_json::from_value(order).context("unknown command")? {
         Order::Add(ssh) => {
-            if !valid(&ssh) {
-                bail!("{ssh:?} is not a name for ssh. Use one from ~/.ssh/config, or user@address");
-            }
-            {
-                let store = app.store();
-                match copy::machines(&store)?.iter().rev().find(|m| m.ssh == ssh) {
-                    Some(m) => store.exec("UPDATE machines SET connect = 1 WHERE id = ?", &[&m.id])?,
-                    None => store.exec("INSERT INTO machines (ssh) VALUES (?)", &[&ssh])?,
-                };
-            }
-            connect(app, ssh.clone()); // also if it is connected already, to try again at once
+            add(app, &ssh)?;
             let end = Instant::now() + FIRST_TRY;
             while Instant::now() < end && app.links.all().get(&ssh).is_some_and(|l| l.state == State::Connecting) {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -388,28 +557,76 @@ async fn obey(app: &Arc<App>, order: Value) -> Result<String> {
             list(app)
         }
         Order::Remove(ssh) => {
-            if let Some(l) = app.links.all().remove(&ssh) {
-                l.task.abort();
-            }
-            let was = {
-                let store = app.store();
-                let was = store.exec("UPDATE machines SET connect = 0 WHERE ssh = ? AND connect", &[&ssh])?;
-                store.exec("DELETE FROM machines WHERE ssh = ? AND host_id IS NULL", &[&ssh])?;
-                was
-            };
-            if was == 0 {
-                bail!("there is no machine called {ssh}. `sb machine list` shows them");
-            }
-            let _ = app.updates.send(json!({"type": "change", "session_id": null}));
-            Ok(format!("Removed {ssh}. What was copied from it stays here until you delete it. It keeps running, with the risk rules it last got from here.\n"))
+            disconnect(app, &ssh, false)?;
+            Ok(format!("Removed {ssh}. Its sessions have left the map, but are kept: if you add it again, it goes on from there. Its agents keep running, with the risk rules it last got from here.\n"))
         }
         Order::List => list(app),
+        _ => bail!("unknown command"),
     }
+}
+
+/// Does what I chose in the panel. It does not wait for a connection.
+pub fn change(app: &Arc<App>, order: Value) -> Result<()> {
+    let hide = |ssh: &str, on: bool| {
+        let store = app.store();
+        if ssh.is_empty() {
+            return store.set("hide_here", if on { "1" } else { "0" });
+        }
+        store.exec("UPDATE machines SET hidden = ?2 WHERE ssh = ?1 AND (connect OR paused)", &[&ssh, &on])?;
+        Ok(())
+    };
+    match serde_json::from_value(order).context("unknown command")? {
+        Order::Add(ssh) => add(app, &ssh)?,
+        Order::Pause(ssh) => disconnect(app, &ssh, true)?,
+        Order::Remove(ssh) => disconnect(app, &ssh, false)?,
+        Order::Hide(ssh) => hide(&ssh, true)?,
+        Order::Show(ssh) => hide(&ssh, false)?,
+        Order::List => {}
+    }
+    let _ = app.updates.send(json!({"type": "change", "session_id": null}));
+    Ok(())
+}
+
+fn add(app: &Arc<App>, ssh: &str) -> Result<()> {
+    if !valid(ssh) {
+        bail!("{ssh:?} is not a name for ssh. Use one from ~/.ssh/config, or user@address");
+    }
+    {
+        let store = app.store();
+        let all = copy::machines(&store)?;
+        // If it has had several databases, the latest one.
+        match all.iter().rev().filter(|m| m.ssh == ssh).max_by_key(|m| (m.connect, m.paused, m.id)) {
+            Some(m) => store.exec("UPDATE machines SET connect = 1, paused = 0 WHERE id = ?", &[&m.id])?,
+            None => store.exec("INSERT INTO machines (ssh) VALUES (?)", &[&ssh])?,
+        };
+    }
+    connect(app, ssh.to_owned()); // also if it is connected already, to try again at once
+    Ok(())
+}
+
+/// With `keep`, it stays in the panel.
+fn disconnect(app: &App, ssh: &str, keep: bool) -> Result<()> {
+    let was = app.links.all().remove(ssh);
+    if let Some(l) = &was {
+        l.task.abort();
+    }
+    {
+        let store = app.store();
+        if was.is_some_and(|l| l.state == State::Connected) {
+            store.exec("UPDATE machines SET seen = ?2 WHERE ssh = ?1 AND connect", &[&ssh, &now()])?;
+        }
+        if store.exec("UPDATE machines SET connect = 0, paused = ?2 WHERE ssh = ?1 AND (connect OR paused)", &[&ssh, &keep])? == 0 {
+            bail!("there is no machine called {ssh}. `sb machine list` shows them");
+        }
+        store.exec("DELETE FROM machines WHERE ssh = ? AND host_id IS NULL AND NOT paused", &[&ssh])?;
+    }
+    let _ = app.updates.send(json!({"type": "change", "session_id": null}));
+    Ok(())
 }
 
 fn list(app: &App) -> Result<String> {
     let store = app.store();
-    let all: Vec<Machine> = copy::machines(&store)?.into_iter().filter(|m| m.connect).collect();
+    let all: Vec<Machine> = copy::machines(&store)?.into_iter().filter(|m| m.connect || m.paused).collect();
     if all.is_empty() {
         return Ok("No other machines. Add one by the name you use for ssh: sb machine add <name>\n".into());
     }
@@ -417,13 +634,37 @@ fn list(app: &App) -> Result<String> {
     let wide = all.iter().map(|m| m.ssh.len()).max().unwrap_or(0);
     let mut out = String::new();
     for m in &all {
-        let Some(l) = links.get(&m.ssh) else { continue };
-        out += &format!("{:wide$}  {}\n", m.ssh, about(m, l, now()));
+        let ssh = &m.ssh;
+        let text = match links.get(ssh).filter(|_| m.connect) {
+            None => format!("disconnected. Connect it with `sb machine add {ssh}`"),
+            Some(l) => match about(m, l, now()) {
+                (text, Some(fix)) if l.state == State::Refused => format!("{text}. {fix} with `sb machine remove {ssh}`"),
+                (text, Some(fix)) => format!("{text}. {fix}, then run `sb machine add {ssh}`"),
+                (text, None) => text,
+            },
+        };
+        out += &format!("{ssh:wide$}  {text}\n");
     }
     Ok(out)
 }
 
-fn about(m: &Machine, l: &Link, now: i64) -> String {
+impl State {
+    fn as_str(self) -> &'static str {
+        match self {
+            State::Connecting => "connecting",
+            State::Connected => "connected",
+            State::Offline => "offline",
+            State::Login => "login",
+            State::Missing => "missing",
+            State::Stopped => "stopped",
+            State::Outdated => "outdated",
+            State::Refused => "refused",
+        }
+    }
+}
+
+/// How a link is, and what I have to do about it, after which it must be told to try again.
+fn about(m: &Machine, l: &Link, now: i64) -> (String, Option<String>) {
     let ssh = &m.ssh;
     let last = match m.seen.map(|t| (now - t) / 60_000) {
         Some(0) => " Last heard from less than a minute ago.".into(),
@@ -433,15 +674,15 @@ fn about(m: &Machine, l: &Link, now: i64) -> String {
     };
     let why = &l.why;
     match l.state {
-        State::Connected if l.ahead.abs() > 5000 => format!("connected. Its clock is {} s {} this one's, so what is new since your last review can be wrong", l.ahead.abs() / 1000, if l.ahead > 0 { "ahead of" } else { "behind" }),
-        State::Connected => "connected".into(),
-        State::Connecting => "connecting".into(),
-        State::Offline => format!("offline: {why}.{last} It is tried again by itself"),
-        State::Login => format!("ssh needs you: {why}. Run `ssh {ssh}` once, then `sb machine add {ssh}`"),
-        State::Missing => format!("{why}, or not in ~/.cargo/bin, ~/.local/bin or PATH. Install it there, then run `sb machine add {ssh}`"),
-        State::Stopped => format!("{why}. Start it there with `make start` or `sb daemon`, then run `sb machine add {ssh}`"),
-        State::Outdated => format!("{why}. Update it and restart its daemon, then run `sb machine add {ssh}`"),
-        State::Refused => format!("not connected: {why}. Take it off with `sb machine remove {ssh}`"),
+        State::Connected if l.ahead.abs() > 5000 => (format!("connected. Its clock is {} s {} this one's, so what is new since your last review can be wrong", l.ahead.abs() / 1000, if l.ahead > 0 { "ahead of" } else { "behind" }), None),
+        State::Connected => ("connected".into(), None),
+        State::Connecting => ("connecting".into(), None),
+        State::Offline => (format!("offline: {why}.{last} It is tried again by itself"), None),
+        State::Login => (format!("ssh needs you: {why}"), Some(format!("Run `ssh {ssh}` once"))),
+        State::Missing => (format!("{why}, or not in ~/.cargo/bin, ~/.local/bin or PATH"), Some("Install it there".into())),
+        State::Stopped => (why.clone(), Some("Start it there with `make start` or `sb daemon`".into())),
+        State::Outdated => (why.clone(), Some("Update it and restart its daemon".into())),
+        State::Refused => (format!("not connected: {why}"), Some("Take it off".into())),
     }
 }
 

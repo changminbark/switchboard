@@ -6,7 +6,6 @@ mod tmux;
 use crate::daemon::{App, now};
 use anyhow::{Context, Result, bail};
 use axum::extract::ws::{Message, WebSocket};
-use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -36,6 +35,13 @@ impl Pane {
             return Some(Pane::Tmux { socket: socket.into(), server: server.into(), id });
         }
         Some(Pane::Herdr { socket: get("HERDR_SOCKET_PATH")?, id: get("HERDR_PANE_ID")? })
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Pane::Tmux { .. } => "tmux",
+            Pane::Herdr { .. } => "herdr",
+        }
     }
 
     /// The values become arguments and commands, and anything of mine can write to the daemon's socket.
@@ -112,17 +118,37 @@ fn size(cols: u16, rows: u16) -> Size {
 /// Lone Enters that follow each other faster than this are dropped. A held key repeats about this fast at most.
 const ENTER_GAP: Duration = Duration::from_millis(25);
 
+/// The page, either connected to this daemon or to the hub that passes everything on.
+pub trait Page: Send {
+    fn send(&mut self, message: Message) -> impl Future<Output = Result<()>> + Send;
+    /// None once it is gone. Nothing is lost if this is dropped while it waits.
+    fn next(&mut self) -> impl Future<Output = Option<Message>> + Send;
+    fn close(&mut self) -> impl Future<Output = ()> + Send;
+}
+
+impl Page for WebSocket {
+    async fn send(&mut self, message: Message) -> Result<()> {
+        Ok(WebSocket::send(self, message).await?)
+    }
+    async fn next(&mut self) -> Option<Message> {
+        self.recv().await?.ok()
+    }
+    async fn close(&mut self) {
+        let _ = WebSocket::send(self, Message::Close(None)).await;
+    }
+}
+
 /// Connects the page to a session's terminal until either side ends.
-pub async fn serve(app: Arc<App>, session: String, cols: u16, rows: u16, mut page: WebSocket) {
+pub async fn serve(app: Arc<App>, session: String, cols: u16, rows: u16, mut page: impl Page) {
     let why = match run(&app, &session, size(cols, rows), &mut page).await {
         Ok(why) => why.to_owned(),
         Err(e) => format!("{e:#}"),
     };
     let _ = page.send(Message::text(json!({"closed": why}).to_string())).await;
-    let _ = page.close().await;
+    page.close().await;
 }
 
-async fn run(app: &Arc<App>, session: &str, size: Size, page: &mut WebSocket) -> Result<&'static str> {
+async fn run(app: &Arc<App>, session: &str, size: Size, page: &mut impl Page) -> Result<&'static str> {
     let pane = app.pane(session)?.context("This session is not running in herdr or tmux.")?;
     let mut control = tokio::task::spawn_blocking(move || open(&pane)).await??;
     // Dropping it disconnects. The agent and its terminal go on.
@@ -186,8 +212,8 @@ async fn run(app: &Arc<App>, session: &str, size: Size, page: &mut WebSocket) ->
                 }
             }
             message = page.next() => match message {
-                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return Ok("Disconnected."),
-                Some(Ok(Message::Binary(keys))) => {
+                None | Some(Message::Close(_)) => return Ok("Disconnected."),
+                Some(Message::Binary(keys)) => {
                     // Checked here and not only on the page, because a key could accept what was just asked.
                     if app.requests.locked(session, &unlocked).is_some() {
                         continue;
@@ -199,7 +225,7 @@ async fn run(app: &Arc<App>, session: &str, size: Size, page: &mut WebSocket) ->
                     // The loop sends them on, at once if no tool call just began.
                     held.push(keys.to_vec());
                 }
-                Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
+                Some(Message::Text(text)) => match serde_json::from_str(&text) {
                     Ok(Ask::Resize(cols, rows)) => to.write_all(&control.resize(self::size(cols, rows))).await?,
                     Ok(Ask::Scroll(lines)) => to.write_all(&control.scroll(lines.clamp(-200, 200))).await?,
                     Ok(Ask::Unlock(id)) => {
@@ -207,7 +233,7 @@ async fn run(app: &Arc<App>, session: &str, size: Size, page: &mut WebSocket) ->
                     }
                     Err(_) => {}
                 },
-                Some(Ok(_)) => {}
+                Some(_) => {}
             },
             // The lock may have changed. Missed updates do not matter, since it is read again each time.
             _ = updates.recv() => {}

@@ -1,5 +1,5 @@
 // The side panel: one session as a card first, with the timeline and the agent's state behind tabs.
-import { DID, agentMark, ago, api, brief, clock, colorOf, count, describe, description, duration, elsewhere, focusButton, fold, foldAll, folders, h, headline, icon, inside, keysOf, kept, kindOf, known, label, lastSeen, machineMark, machineOf, name, open, placeUrl, renameButton, renameIn, renamed, sessionTip, sessionUrl, since, size, statusOf, where } from "./base.js";
+import { DID, agentMark, ago, api, brief, clock, colorOf, count, describe, description, duration, focusButton, fold, foldAll, folders, h, headline, icon, inside, keysOf, kept, kindOf, known, label, lastSeen, machineMark, machineOf, name, noTerminal, open, placeUrl, renameButton, renameIn, renamed, sessionTip, sessionUrl, since, size, statusOf, where } from "./base.js";
 import { changedBy, changes as diffs, flagChips, partName, partUrl } from "./changes.js";
 import { drawLine } from "./line.js";
 import { formatting, words } from "./markdown.js";
@@ -124,7 +124,7 @@ async function now(id, query, c) {
     c.needs.length ? need(c.needs[0], c.needs.length - 1, id, c) : h("section", { className: "need calm" }, h("div", { className: "need-head" }, h("span", { className: "tile " + st.tone }, icon(st.icon)), h("div", {}, h("div", { className: "small dim" }, st.label), h("h2", {}, "Nothing needed from you")))),
     changes(id, c, [files, fails, compacted]),
     !c.terminal && !c.trashed && h("section", { className: "last" }, c.last_message && c.needs[0]?.kind !== "finished" && [h("h3", {}, "What it said last"), said("last" + id, c.last_message, null)],
-      h("p", { className: "dim small" }, icon("terminal"), c.status === "ended" ? "This session has ended, so there is no terminal." : elsewhere(id) ? `Its terminal is${elsewhere(id)}.` : "Start the agent in herdr or tmux to use its terminal here.")),
+      h("p", { className: "dim small" }, icon("terminal"), c.status === "ended" ? "This session has ended, so there is no terminal." : noTerminal(id))),
     h("label", { className: "sticky", title: "Only you see this. It is here when you come back to the session" }, icon("note"), h("input", { id: "note", value: c.note || "", maxLength: 500, placeholder: "Leave yourself a note for next time", "aria-label": "Note to self", onchange: (e) => api(`/sessions/${enc(id)}/note`, { text: e.target.value }) })),
     c.incomplete && h("p", { className: "dim small" }, "Switchboard was not running when this session started, so the beginning is missing."),
   ];
@@ -315,8 +315,13 @@ const keeping = (id, now) => h("div", { className: "seg small", role: "group", "
   ["default", "Default", "On the canvas until it is closed or inactive for a day. After 14 days without activity it moves to the Trash"],
   ["hide", "Hide", "Off the canvas, unless something new happens in it. After 14 days without activity it moves to the Trash"],
 ].map(([v, text, hint]) => h("button", { title: hint, "aria-pressed": String(v === now), onclick: () => v !== now && context.keep(id, v) }, text)));
+/** The agent that started this one, if an agent did. */
+function startedBy(id) {
+  const all = context.nodes(), from = all.find((n) => n.session_id === id)?.parent, by = all.find((n) => n.session_id === from);
+  return by && h("a", { className: "started small", href: sessionUrl(from), title: `Started by: ${label(by)}` }, icon("agents"), h("span", {}, label(by, 40)));
+}
 /** Said where the machine of a session cannot be heard, as everything below is then how it was. */
-const lost = (m) => !m.up && h("div", { className: "notice" }, icon("away"), h("span", {}, m.removed ? `${m.name} was removed, so nothing new arrives from it.` : [`${m.name} is not connected, so this may be out of date. Its agents are not affected.${lastSeen(m)} `, h("code", {}, "sb machine list"), " says why."]));
+const lost = (m) => !m.up && h("div", { className: "notice" }, icon("away"), h("span", {}, m.removed ? `You disconnected ${m.name}, so nothing new arrives from it.` : `${m.name} is not connected, so this may be out of date. Its agents are not affected.${lastSeen(m)} The panel of machines says why.`));
 const isWide = (view) => wide ?? (view === "timeline" && layout === "line");
 const hasTerminal = (view, c) => !(view in { timeline: 1, state: 1, changes: 1 }) && c.terminal && !c.trashed;
 
@@ -465,7 +470,7 @@ export async function render({ session: id, place, view, query }, refresh) {
         !c.trashed && deleteButton(key),
         h("button", { className: "icon-btn", title: "Wider or narrower", "aria-label": "Wider or narrower", onclick: () => { wide = !isWide(view); panel.classList.toggle("wide", wide); } }, icon("wide")),
         close()),
-      h("div", { className: "badges" }, h("span", { className: "chip " + st.tone, title: st.hint }, icon(st.icon), st.label), agentMark(c, true), machineMark(id), !c.trashed && keeping(id, c.show)),
+      h("div", { className: "badges" }, h("span", { className: "chip " + st.tone, title: st.hint }, icon(st.icon), st.label), agentMark(c, true), machineMark(id), startedBy(id), !c.trashed && keeping(id, c.show)),
       heading(key, c.name || start, c.name || "", start, c.cwd && `Started in ${c.cwd}`),
       long && fold("goal" + id, h("span", { className: "small" }, "Your words"), () => [["Latest ask", c.latest_ask?.text], ["Initial prompt", goal]].map(([title, text]) => text && [h("h4", {}, title), h("div", { className: "quote" }, words(text))])),
       h("nav", { className: "tabs", "aria-label": "Session views" }, tab("", "Now", "bell", "What it needs from you and what changed"), tab("timeline", "Timeline", "clock", "Everything that happened, step by step"), tab("changes", "Changes", "pencil", "What it changed, by file and function, and why"), tab("state", "State", "layers", "What the agent is probably working from: summaries, instruction files and its plan"))),

@@ -8,7 +8,7 @@ use crate::snapshot::{Call, Look, Named, Reads, Tracker};
 use crate::store::Store;
 use crate::requests::{self, Requests};
 use crate::terminal::{self, Pane};
-use crate::{adapter, api, archive, attention, changes, link, trash, views};
+use crate::{adapter, api, archive, attention, changes, link, spawns, trash, views};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -209,7 +209,14 @@ impl App {
         self.announce(store, critical.iter().copied().filter(|id| shown.iter().any(|i| i.event["id"] == *id)))
     }
 
-    /// The pane of a session that still runs. Each pane belongs to the session that last reported from it.
+    /// Whether I can open a session's terminal from here.
+    pub fn has_terminal(&self, session: &str) -> Result<bool> {
+        let Some(machine) = link::split(session).0 else { return Ok(self.pane(session)?.is_some()) };
+        let store = self.store();
+        Ok(self.links.up(machine) && store.pane_there(session)?.is_some() && !views::ended(&store, session)?)
+    }
+
+    /// The pane of a session on this machine that still runs. Each pane belongs to the session that last reported from it.
     pub fn pane(&self, session: &str) -> Result<Option<Pane>> {
         let store = self.store();
         if views::ended(&store, session)? {
@@ -235,8 +242,10 @@ impl App {
         let out = out?;
         self.requests.release(&out.resolved);
         if let Some(session) = &out.session_id {
-            if let Some(pane) = terminal::from_message(m.pane) {
-                store.set_pane(session, &serde_json::to_string(&pane)?)?;
+            if let Some(pane) = terminal::from_message(m.pane)
+                && store.set_pane(session, &serde_json::to_string(&pane)?)?
+            {
+                spawns::join(&store, m.ts)?;
             }
             // I sent this prompt from the page.
             let typed = if out.prompted { self.typed.lock().unwrap_or_else(|e| e.into_inner()).remove(session) } else { None };
@@ -257,6 +266,14 @@ impl App {
             let mut all = self.following.lock().unwrap_or_else(|e| e.into_inner());
             all.entry(from.path.clone()).or_insert_with(|| Follow { harness: m.harness.clone(), from, read_to: 0, grew: now() });
         }
+        if out.ask_herdr {
+            let app = self.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Err(e) = app.ask_herdr() {
+                    eprintln!("sb: could not find out where an agent was started: {e:#}");
+                }
+            });
+        }
         for from in out.transcripts {
             let (app, harness) = (self.clone(), m.harness.clone());
             tokio::spawn(async move {
@@ -270,6 +287,17 @@ impl App {
                 .await;
             });
         }
+        Ok(())
+    }
+
+    /// Finds out which machines agents meant by names that only herdr knows, and joins what they started there.
+    fn ask_herdr(&self) -> Result<()> {
+        let labels = spawns::unasked(&self.store())?;
+        let targets = spawns::targets(&terminal::program("herdr"), &labels);
+        let store = self.store();
+        spawns::found(&store, &targets)?;
+        spawns::join(&store, now())?;
+        let _ = self.updates.send(json!({"type": "change", "session_id": null})); // a hub needs it too
         Ok(())
     }
 

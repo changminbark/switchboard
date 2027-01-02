@@ -2,12 +2,11 @@
 mod common;
 use common::*;
 use serde_json::{Value, json};
-use std::net::TcpStream;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
-use tungstenite::{Message, WebSocket};
+use tungstenite::Message;
 
 fn tool(id: &str, command: &str) -> Value {
     json!({"tool_name": "Bash", "tool_input": {"command": command}, "tool_use_id": id})
@@ -125,48 +124,6 @@ fn questions_and_plans_are_answered_in_full() {
     assert!(held.output().contains(r#""answers":{"Which?":"neither, use C"}"#));
 }
 
-struct Tmux(String);
-
-impl Tmux {
-    fn run(&self, args: &[&str]) -> String {
-        let out = Command::new("tmux").args(["-u", "-f", "/dev/null", "-S", &self.0]).args(args).env_remove("TMUX").output().unwrap();
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    }
-}
-
-impl Drop for Tmux {
-    fn drop(&mut self) {
-        self.run(&["kill-server"]); // only the one on this test's own socket
-    }
-}
-
-type Page = WebSocket<TcpStream>;
-
-fn connect(d: &Daemon, session: &str, token: &str) -> Option<Page> {
-    let s = TcpStream::connect(("127.0.0.1", d.port)).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let host = format!("127.0.0.1:{}", d.port);
-    let request = tungstenite::http::Request::get(format!("ws://{host}/api/v1/sessions/{session}/terminal?cols=70&rows=20"))
-        .header("Host", &host).header("Connection", "Upgrade").header("Upgrade", "websocket").header("Sec-WebSocket-Version", "13")
-        .header("Sec-WebSocket-Key", tungstenite::handshake::client::generate_key())
-        .header("Sec-WebSocket-Protocol", format!("switchboard, token.{token}"));
-    tungstenite::client(request.body(()).unwrap(), s).ok().map(|(ws, _)| ws)
-}
-
-/// Reads until the page was sent something that fits. Returns all text and screen output until then.
-fn read(ws: &mut Page, ok: impl Fn(&str) -> bool) -> String {
-    let mut all = String::new();
-    while !ok(&all) {
-        match ws.read() {
-            Ok(Message::Text(t)) => all += &t,
-            Ok(Message::Binary(b)) => all += &String::from_utf8_lossy(&b),
-            Ok(_) => {}
-            Err(e) => panic!("{e}: {all:?}"),
-        }
-    }
-    all
-}
-
 #[test]
 fn a_terminal_is_locked_while_a_request_is_open() {
     if Command::new("tmux").arg("-V").output().is_err() {
@@ -184,8 +141,8 @@ fn a_terminal_is_locked_while_a_request_is_open() {
     report("UserPromptSubmit", json!({"prompt": "hi"})).output();
     d.until("/api/v1/sessions/s/card", |v| v["terminal"] == true);
 
-    assert!(connect(&d, "s", "wrong").is_none(), "needs the token");
-    let mut ws = connect(&d, "s", &d.token).unwrap();
+    assert!(terminal(&d, "s", "wrong").is_none(), "needs the token");
+    let mut ws = terminal(&d, "s", &d.token).unwrap();
     // Without the space after the prompt, which older versions of tmux leave out.
     let all = read(&mut ws, |t| t.contains('$') && t.contains(r#"{"size":[70,20]}"#));
     assert!(all.contains(r#"{"locked":null}"#), "{all}");

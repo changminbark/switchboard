@@ -157,9 +157,11 @@ let machines = [];
 export const setMachines = (all) => { machines = all; };
 export const machineOf = (id) => machines.find((m) => m.key && id.startsWith(m.key)) || machines[0] || { key: "", name: "this machine", up: true };
 /** The machine's name, or nothing while there is only one. */
-export const where = (id) => machines.length > 1 && machineOf(id).name;
+export const where = (id) => (machineOf(id).key || machines.some((m) => m.key && !m.removed)) && machineOf(id).name;
 /** " on <machine>" for a session that is not on this one. */
 export const elsewhere = (id) => { const m = machineOf(id); return m.key ? ` on ${m.name}` : ""; };
+/** Why there is no terminal here, for a session that has not ended. */
+export const noTerminal = (id) => { const m = machineOf(id); return !m.up ? `Its terminal is on ${m.name}, which is not connected.` : `No live terminal. Start the agent in herdr or tmux${elsewhere(id)} to use it here.`; };
 export const lastSeen = (m) => (m.seen ? ` Last heard from ${since(m.seen)}.` : "");
 export const machineMark = (id) => {
   const m = machineOf(id);
@@ -220,8 +222,8 @@ export function brief(text, max = 90) {
 
 /** Every state a session can be in. Colour never carries the meaning alone: each has an icon and a label. */
 export const STATUS = {
-  approval: { label: "Needs approval", icon: "shield", tone: "ask", hint: "The agent wants to do something and is waiting for your yes or no in the terminal" },
-  question: { label: "Has a question", icon: "question", tone: "ask", hint: "The agent asked you something and is waiting for an answer in the terminal" },
+  approval: { label: "Needs approval", icon: "shield", tone: "ask", hint: "The agent wants to do something and is waiting for your yes or no" },
+  question: { label: "Has a question", icon: "question", tone: "ask", hint: "The agent asked you something and is waiting for an answer" },
   failure: { label: "Stopped on an error", icon: "alert", tone: "bad", hint: "The turn ended because of an error, such as a rate limit" },
   finished: { label: "Ready to review", icon: "check", tone: "done", hint: "The agent finished its turn and you have not looked at the result yet" },
   working: { label: "Working", icon: "spark", tone: "busy", hint: "The agent is busy and needs nothing from you" },
@@ -229,7 +231,7 @@ export const STATUS = {
   quiet: { label: "Idle", icon: "moon", tone: "calm", hint: "Nothing is running and nothing is waiting" },
   ended: { label: "Closed", icon: "power", tone: "calm", hint: "This session was closed" },
 };
-export const statusOf = (kind, level) => (kind === "approval" && level === "critical" ? { label: "Critical approval", icon: "shield", tone: "critical", hint: "The agent wants to do something that is hard to undo. Check it before you answer in the terminal" } : STATUS[kind] || STATUS.quiet);
+export const statusOf = (kind, level) => (kind === "approval" && level === "critical" ? { label: "Critical approval", icon: "shield", tone: "critical", hint: "The agent wants to do something that is hard to undo. Check it before you answer" } : STATUS[kind] || STATUS.quiet);
 
 /** Groups of categories, in a fixed order so the colours always mean the same thing. */
 export const DID = [

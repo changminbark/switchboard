@@ -3,6 +3,7 @@ mod api;
 mod archive;
 mod attention;
 mod changes;
+mod choices;
 mod daemon;
 mod event;
 mod ingest;
@@ -17,6 +18,7 @@ mod rust_flags;
 mod shell;
 mod shim;
 mod snapshot;
+mod spawns;
 mod store;
 mod terminal;
 mod trash;
@@ -72,7 +74,7 @@ enum Command {
 enum Machine {
     /// Connect a machine, or try again at once. Use the name that `ssh` knows it by. It needs sb too
     Add { name: String },
-    /// Disconnect a machine. What was copied from it stays
+    /// Disconnect a machine and take it off the list. What was copied from it is kept
     Remove { name: String },
     /// Say how each connection is, and what to do about a problem
     List,
